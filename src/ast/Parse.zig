@@ -138,7 +138,7 @@ fn reserveNode(p: *Parse, tag: Ast.Node.Tag) !usize {
 }
 
 fn unreserveNode(p: *Parse, node_index: usize) void {
-    if (p.nodes.len == node_index) {
+    if (p.nodes.len == node_index + 1) {
         p.nodes.resize(p.gpa, p.nodes.len - 1) catch unreachable;
     } else {
         // There is zombie node left in the tree, let's make it as inoffensive as possible
@@ -311,9 +311,9 @@ const FieldState = union(enum) {
     /// No fields have been seen.
     none,
     /// Currently parsing fields.
-    seen,
-    /// Saw fields and then a declaration after them.
-    /// Payload is first token of previous declaration.
+        seen,
+        /// Saw fields and then a declaration after them.
+        /// Payload is first token of previous declaration.
     end: Node.Index,
     /// There was a declaration between fields, don't report more errors.
     err,
@@ -908,7 +908,6 @@ fn findNextStmt(p: *Parse) void {
     }
 }
 
-/// TestDecl <- KEYWORD_test (STRINGLITERALSINGLE / IDENTIFIER)? Block
 fn expectTestDecl(p: *Parse) Error!Node.Index {
     const test_token = p.assertToken(.keyword_test);
     const name_token: OptionalTokenIndex = switch (p.tokenTag(p.tok_i)) {
@@ -938,10 +937,6 @@ fn expectTestDeclRecoverable(p: *Parse) error{OutOfMemory}!?Node.Index {
     }
 }
 
-/// Decl
-///     <- (KEYWORD_export / KEYWORD_inline / KEYWORD_noinline)? FnProto (SEMICOLON / Block)
-///      / KEYWORD_extern STRINGLITERALSINGLE? FnProto SEMICOLON
-///      / (KEYWORD_export / KEYWORD_extern STRINGLITERALSINGLE?)? KEYWORD_threadlocal? VarDecl
 fn expectTopLevelDecl(p: *Parse) !?Node.Index {
     const extern_export_inline_token = p.nextToken();
     var is_extern: bool = false;
@@ -1017,7 +1012,6 @@ fn expectTopLevelDeclRecoverable(p: *Parse) error{OutOfMemory}!?Node.Index {
     };
 }
 
-/// FnProto <- KEYWORD_fn IDENTIFIER? LPAREN ParamDeclList RPAREN ByteAlign? AddrSpace? LinkSection? CallConv? EXCLAMATIONMARK? TypeExpr !ExprSuffix
 fn parseFnProto(p: *Parse) !?Node.Index {
     const fn_token = p.eatToken(.keyword_fn) orelse return null;
 
@@ -1110,7 +1104,6 @@ fn setVarDeclInitExpr(p: *Parse, var_decl: Node.Index, init_expr: Node.OptionalI
     init_expr_result.* = init_expr;
 }
 
-/// VarDeclProto <- (KEYWORD_const / KEYWORD_var) IDENTIFIER (COLON TypeExpr)? ByteAlign? AddrSpace? LinkSection?
 /// Returns a `*_var_decl` node with its rhs (init expression) initialized to .none.
 fn parseVarDeclProto(p: *Parse) !?Node.Index {
     const mut_token = p.eatToken(.keyword_const) orelse
@@ -1182,7 +1175,6 @@ fn parseVarDeclProto(p: *Parse) !?Node.Index {
     }
 }
 
-/// GlobalVarDecl <- VarDeclProto (EQUAL Expr?) SEMICOLON
 fn parseGlobalVarDecl(p: *Parse) !?Node.Index {
     const var_decl = try p.parseVarDeclProto() orelse return null;
 
@@ -1247,25 +1239,6 @@ fn expectContainerField(p: *Parse) !Node.Index {
     }
 }
 
-/// BlockStatement
-///     <- Statement
-///      / KEYWORD_defer BlockExprStatement
-///      / KEYWORD_errdefer BlockExprStatement
-///      / !StatementPrefix KEYWORD_comptime? VarAssignStatement
-///
-/// Statement
-///     <- IfStatement
-///      / LabeledStatement
-///      / KEYWORD_nosuspend BlockExprStatement
-///      / KEYWORD_comptime BlockExpr
-///      / KEYWORD_suspend BlockExprStatement
-///      / !StatementPrefix KEYWORD_comptime? AssignExpr SEMICOLON
-///
-/// StatementPrefix
-///     <- KEYWORD_if
-///      / BlockLabel? (LBRACE / KEYWORD_inline? (KEYWORD_for / KEYWORD_while) / KEYWORD_switch)
-///      / KEYWORD_nosuspend
-///      / KEYWORD_comptime BlockExprPrefix
 fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
     if (p.eatToken(.keyword_comptime)) |comptime_token| {
         const opt_block_expr = try p.parseBlockExpr();
@@ -1347,7 +1320,6 @@ fn expectStatement(p: *Parse, is_block_level: bool) Error!Node.Index {
     }
 }
 
-/// VarAssignStatement <- (VarDeclProto / Expr) (COMMA (VarDeclProto / Expr))* EQUAL Expr SEMICOLON
 fn expectVarAssignStatement(p: *Parse, comptime_token: ?TokenIndex) !Node.Index {
     const scratch_top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(scratch_top);
@@ -1477,11 +1449,6 @@ fn expectStatementRecoverable(p: *Parse) Error!?Node.Index {
     }
 }
 
-/// IfStatement
-///     <- IfPrefix BlockExpr (KEYWORD_else Payload? Statement / !KEYWORD_else)
-///      / IfPrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Payload? Statement)
-///
-/// IfPrefix <- KEYWORD_if LPAREN Expr RPAREN PtrPayload?
 fn expectIfStatement(p: *Parse) !Node.Index {
     const if_token = p.assertToken(.keyword_if);
     _ = try p.expectToken(.l_paren);
@@ -1539,7 +1506,6 @@ fn expectIfStatement(p: *Parse) !Node.Index {
     });
 }
 
-/// LabeledStatement <- BlockLabel? (Block / LoopStatement / SwitchExpr)
 fn parseLabeledStatement(p: *Parse) !?Node.Index {
     const opt_label_token = p.parseBlockLabel();
 
@@ -1566,7 +1532,6 @@ fn parseLabeledStatement(p: *Parse) !?Node.Index {
     return p.failMsg(.{ .tag = .expected_labelable, .token = after_colon });
 }
 
-/// LoopStatement <- KEYWORD_inline? (ForStatement / WhileStatement)
 fn parseLoopStatement(p: *Parse) !?Node.Index {
     const inline_token = p.eatToken(.keyword_inline);
 
@@ -1579,9 +1544,6 @@ fn parseLoopStatement(p: *Parse) !?Node.Index {
     return p.fail(.expected_inlinable);
 }
 
-/// ForStatement
-///     <- ForPrefix BlockExpr (KEYWORD_else Statement / !KEYWORD_else)
-///      / ForPrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Statement)
 fn parseForStatement(p: *Parse) !?Node.Index {
     const for_token = p.eatToken(.keyword_for) orelse return null;
 
@@ -1634,11 +1596,6 @@ fn parseForStatement(p: *Parse) !?Node.Index {
     });
 }
 
-/// WhilePrefix <- KEYWORD_while LPAREN Expr RPAREN PtrPayload? WhileContinueExpr?
-///
-/// WhileStatement
-///     <- WhilePrefix BlockExpr (KEYWORD_else Payload? Statement / !KEYWORD_else)
-///      / WhilePrefix !BlockExprPrefix AssignExpr (SEMICOLON / KEYWORD_else Payload? Statement)
 fn parseWhileStatement(p: *Parse) !?Node.Index {
     const while_token = p.eatToken(.keyword_while) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -1726,9 +1683,6 @@ fn parseWhileStatement(p: *Parse) !?Node.Index {
     });
 }
 
-/// BlockExprStatement
-///     <- BlockExpr
-///      / !BlockExprPrefix AssignExpr SEMICOLON
 fn parseBlockExprStatement(p: *Parse) !?Node.Index {
     const block_expr = try p.parseBlockExpr();
     if (block_expr) |expr| return expr;
@@ -1744,7 +1698,6 @@ fn expectBlockExprStatement(p: *Parse) !Node.Index {
     return try p.parseBlockExprStatement() orelse return p.fail(.expected_block_or_expr);
 }
 
-/// BlockExpr <- BlockLabel? Block
 fn parseBlockExpr(p: *Parse) Error!?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .identifier => {
@@ -1762,33 +1715,11 @@ fn parseBlockExpr(p: *Parse) Error!?Node.Index {
     }
 }
 
-/// AssignExpr <- Expr (AssignOp Expr / (COMMA Expr)+ EQUAL Expr / !AssignOp !COMMA)
-///
-/// AssignOp
-///     <- ASTERISKEQUAL
-///      / ASTERISKPIPEEQUAL
-///      / SLASHEQUAL
-///      / PERCENTEQUAL
-///      / PLUSEQUAL
-///      / PLUSPIPEEQUAL
-///      / MINUSEQUAL
-///      / MINUSPIPEEQUAL
-///      / LARROW2EQUAL
-///      / LARROW2PIPEEQUAL
-///      / RARROW2EQUAL
-///      / AMPERSANDEQUAL
-///      / CARETEQUAL
-///      / PIPEEQUAL
-///      / ASTERISKPERCENTEQUAL
-///      / PLUSPERCENTEQUAL
-///      / MINUSPERCENTEQUAL
-///      / EQUAL
 fn parseAssignExpr(p: *Parse) !?Node.Index {
     const expr = try p.parseExpr() orelse return null;
     return try p.finishAssignExpr(expr);
 }
 
-/// SingleAssignExpr <- Expr (AssignOp Expr / !AssignOp)
 fn parseSingleAssignExpr(p: *Parse) !?Node.Index {
     const lhs = try p.parseExpr() orelse return null;
     const tag = assignOpNode(p.tokenTag(p.tok_i)) orelse return lhs;
@@ -1882,7 +1813,7 @@ fn expectAssignExpr(p: *Parse) !Node.Index {
 }
 
 fn parseExpr(p: *Parse) Error!?Node.Index {
-    return p.parseExprPrecedence(0);
+    return p.parseExprPrecedence(.start, p.tok_i);
 }
 
 fn expectExpr(p: *Parse) Error!Node.Index {
@@ -1894,67 +1825,335 @@ const Assoc = enum {
     none,
 };
 
-const OperInfo = struct {
-    prec: i8,
-    tag: Node.Tag,
+const PrecClass = struct {
+    group: Group,
     assoc: Assoc = Assoc.left,
+
+    const Group = enum {
+        const num_distinct = std.meta.fieldNames(Group).len;
+
+        top,
+
+        arithmetic_product_chainable,
+        arithmetic_mod_nonchainable,
+        arithmetic_sum,
+
+        bitwise_shift,
+        bitwise_and,
+        bitwise_xor,
+        bitwise_or,
+
+        comparison,
+
+        bool_and,
+        bool_or,
+
+        recovery_orelse,
+        recovery_catch,
+
+        root,
+
+        const Major = enum {
+            top,
+            arithmetic,
+            bitwise,
+            comparison,
+            bool,
+            recovery,
+            root,
+        };
+
+        fn getMajor(group: Group) Major {
+            return switch (group) {
+                .top,
+                => .top,
+
+                .arithmetic_product_chainable,
+                .arithmetic_mod_nonchainable,
+                .arithmetic_sum,
+                => .arithmetic,
+
+                .bitwise_shift,
+                .bitwise_and,
+                .bitwise_xor,
+                .bitwise_or,
+                => .bitwise,
+
+                .comparison,
+                => .comparison,
+
+                .bool_and,
+                .bool_or,
+                => .bool,
+
+                .recovery_orelse,
+                .recovery_catch,
+                => .recovery,
+
+                .root,
+                => .root,
+            };
+        }
+    };
+
+    pub const start: PrecClass = .{ .group = .root };
+
+    pub const Rel = enum(i2) {
+        lt = -1,
+        eq = 0,
+        gt = 1,
+
+        fn inverted(self: Rel) Rel {
+            return @fromBackingInt(@intCast(-@backingInt(self)));
+        }
+    };
+
+    const PrecedenceArray = [Group.num_distinct][Group.num_distinct]?Rel;
+
+    fn setMajorRelation(prec_array: *PrecedenceArray, major_a: Group.Major, rel: Rel, major_b: Group.Major) void {
+        for (std.meta.fieldNames(Group), 0..) |fieldname_i, i| {
+            if (@field(Group, fieldname_i).getMajor() != major_a) continue;
+
+            for (std.meta.fieldNames(Group), 0..) |fieldname_j, j| {
+                if (@field(Group, fieldname_j).getMajor() != major_b) continue;
+
+                prec_array[i][j] = rel;
+                prec_array[j][i] = rel.inverted();
+            }
+        }
+    }
+
+    fn setMinorRelation(prec_array: *PrecedenceArray, minor_a: Group, rel: Rel, minor_b: Group) void {
+        prec_array[@backingInt(minor_a)][@backingInt(minor_b)] = rel;
+        prec_array[@backingInt(minor_b)][@backingInt(minor_a)] = rel.inverted();
+    }
+
+    /// order[y][x] --> y cmp x
+    const precedence_ordering = b: {
+        @setEvalBranchQuota(20_000);
+        const major_greater_than_relations = [_][2]Group.Major{
+            // zig fmt: off
+            .{ .top,        .arithmetic },
+            .{ .top,        .bitwise },
+            .{ .top,        .recovery },
+            .{ .arithmetic, .comparison },
+            .{ .bitwise,    .comparison },
+            .{ .comparison, .bool },
+            .{ .bool,       .root },
+            .{ .recovery,   .root },
+            // zig fmt: on
+        };
+
+        var order: PrecedenceArray = @splat(@splat(null));
+
+        for (major_greater_than_relations) |relation| {
+            setMajorRelation(&order, relation[0], .gt, relation[1]);
+        }
+
+        setMinorRelation(&order, .arithmetic_mod_nonchainable, .gt, .arithmetic_sum);
+        setMinorRelation(&order, .arithmetic_product_chainable, .gt, .arithmetic_sum);
+
+        computeTransitiveOrdering(&order);
+        break :b order;
+    };
+
+    /// Uses the table from Zig-0.17.0
+    ///   * / % *% *| ||
+    ///   + - ++ +% -% +| -|
+    ///   << >> <<|
+    ///   & ^ | orelse catch
+    ///   == != < > <= >=
+    ///   and
+    ///   or
+    const v0_17_precedence_ordering = b: {
+        @setEvalBranchQuota(20_000);
+
+        var order: PrecedenceArray = @splat(@splat(null));
+
+        setMinorRelation(&order, .top, .gt, .arithmetic_product_chainable);
+
+        setMinorRelation(&order, .arithmetic_product_chainable, .eq, .arithmetic_mod_nonchainable);
+        setMinorRelation(&order, .arithmetic_mod_nonchainable, .gt, .arithmetic_sum);
+
+        setMinorRelation(&order, .arithmetic_sum, .gt, .bitwise_shift);
+
+        setMinorRelation(&order, .bitwise_shift, .gt, .bitwise_and);
+
+        setMinorRelation(&order, .bitwise_and, .eq, .bitwise_xor);
+        setMinorRelation(&order, .bitwise_and, .eq, .bitwise_or);
+        setMinorRelation(&order, .bitwise_and, .eq, .recovery_catch);
+        setMinorRelation(&order, .bitwise_and, .eq, .recovery_orelse);
+
+        setMinorRelation(&order, .bitwise_and, .gt, .comparison);
+
+        setMinorRelation(&order, .comparison, .gt, .bool_and);
+
+        setMinorRelation(&order, .bool_and, .gt, .bool_or);
+
+        setMinorRelation(&order, .bool_or, .gt, .root);
+
+        computeTransitiveOrdering(&order);
+        for (order) |row| {
+            for (row) |item| {
+                if (item == null) @compileError("Null entry in old precedence ordering which had none.");
+            }
+        }
+        break :b order;
+    };
+
+    pub fn cmp(lhs: PrecClass, rhs: PrecClass) ?Rel {
+        return PrecClass.precedence_ordering[@backingInt(lhs.group)][@backingInt(rhs.group)];
+    }
+
+    pub fn v0_17_cmp(lhs: PrecClass, rhs: PrecClass) Rel {
+        return PrecClass.v0_17_precedence_ordering[@backingInt(lhs.group)][@backingInt(rhs.group)].?;
+    }
+
+    fn computeTransitiveOrdering(order: *PrecedenceArray) void {
+        for (0..Group.num_distinct) |i| for (0..Group.num_distinct) |j| for (0..Group.num_distinct) |k| {
+            if (order[i][j] == null or order[j][k] == null) continue;
+            // X < Y < Z ==> X < Z         X > Y > Z ==> X > Z
+            if (order[i][j] == order[j][k]) order[i][k] = order[i][j];
+            // X = Y < Z ==> X < Z         X = Y > Z ==> X > Z
+            if (order[i][j] == .eq) order[i][k] = order[j][k];
+            // X < Y = Z ==> X < Z         X > Y = Z ==> X > Z
+            if (order[j][k] == .eq) order[i][k] = order[i][j];
+        };
+        for (0..Group.num_distinct) |i| for (0..Group.num_distinct) |j| {
+            if (i == j) order[i][j] = .eq;
+            if (order[i][j] == null and order[j][i] != null) order[i][j] = order[j][i].?.inverted();
+        };
+    }
 };
 
-// A table of binary operator information. Higher precedence numbers are
-// stickier. All operators at the same precedence level should have the same
-// associativity.
-const operTable = std.enums.directEnumArrayDefault(Token.Tag, OperInfo, .{ .prec = -1, .tag = Node.Tag.root }, 0, .{
-    .keyword_or = .{ .prec = 10, .tag = .bool_or },
+const OperInfo = struct {
+    prec: PrecClass,
+    tag: Node.Tag,
+};
 
-    .keyword_and = .{ .prec = 20, .tag = .bool_and },
+const operTable = std.enums.directEnumArrayDefault(Token.Tag, OperInfo, .{ .prec = .start, .tag = Node.Tag.root }, 0, .{
+    // zig fmt: off
+    .keyword_or =                            .{ .prec = .{ .group = .bool_or },                                          .tag = .bool_or },
 
-    .equal_equal = .{ .prec = 30, .tag = .equal_equal, .assoc = Assoc.none },
-    .bang_equal = .{ .prec = 30, .tag = .bang_equal, .assoc = Assoc.none },
-    .angle_bracket_left = .{ .prec = 30, .tag = .less_than, .assoc = Assoc.none },
-    .angle_bracket_right = .{ .prec = 30, .tag = .greater_than, .assoc = Assoc.none },
-    .angle_bracket_left_equal = .{ .prec = 30, .tag = .less_or_equal, .assoc = Assoc.none },
-    .angle_bracket_right_equal = .{ .prec = 30, .tag = .greater_or_equal, .assoc = Assoc.none },
+    .keyword_and =                           .{ .prec = .{ .group = .bool_and },                                         .tag = .bool_and },
 
-    .ampersand = .{ .prec = 40, .tag = .bit_and },
-    .caret = .{ .prec = 40, .tag = .bit_xor },
-    .pipe = .{ .prec = 40, .tag = .bit_or },
-    .keyword_orelse = .{ .prec = 40, .tag = .@"orelse" },
-    .keyword_catch = .{ .prec = 40, .tag = .@"catch" },
+    .equal_equal =                           .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .equal_equal },
+    .bang_equal =                            .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .bang_equal },
+    .angle_bracket_left =                    .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .less_than },
+    .angle_bracket_right =                   .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .greater_than },
+    .angle_bracket_left_equal =              .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .less_or_equal },
+    .angle_bracket_right_equal =             .{ .prec = .{ .group = .comparison, .assoc = Assoc.none },                  .tag = .greater_or_equal },
 
-    .angle_bracket_angle_bracket_left = .{ .prec = 50, .tag = .shl },
-    .angle_bracket_angle_bracket_left_pipe = .{ .prec = 50, .tag = .shl_sat },
-    .angle_bracket_angle_bracket_right = .{ .prec = 50, .tag = .shr },
+    .ampersand =                             .{ .prec = .{ .group = .bitwise_and },                                      .tag = .bit_and },
+    .caret =                                 .{ .prec = .{ .group = .bitwise_xor },                                      .tag = .bit_xor },
+    .pipe =                                  .{ .prec = .{ .group = .bitwise_or },                                       .tag = .bit_or },
 
-    .plus = .{ .prec = 60, .tag = .add },
-    .minus = .{ .prec = 60, .tag = .sub },
-    .plus_plus = .{ .prec = 60, .tag = .array_cat },
-    .plus_percent = .{ .prec = 60, .tag = .add_wrap },
-    .minus_percent = .{ .prec = 60, .tag = .sub_wrap },
-    .plus_pipe = .{ .prec = 60, .tag = .add_sat },
-    .minus_pipe = .{ .prec = 60, .tag = .sub_sat },
+    .keyword_orelse =                        .{ .prec = .{ .group = .recovery_orelse },                                  .tag = .@"orelse" },
+    .keyword_catch =                         .{ .prec = .{ .group = .recovery_catch },                                   .tag = .@"catch" },
 
-    .pipe_pipe = .{ .prec = 70, .tag = .merge_error_sets },
-    .asterisk = .{ .prec = 70, .tag = .mul },
-    .slash = .{ .prec = 70, .tag = .div },
-    .percent = .{ .prec = 70, .tag = .mod },
-    .asterisk_percent = .{ .prec = 70, .tag = .mul_wrap },
-    .asterisk_pipe = .{ .prec = 70, .tag = .mul_sat },
+    .angle_bracket_angle_bracket_left =      .{ .prec = .{ .group = .bitwise_shift, .assoc = Assoc.none },               .tag = .shl },
+    .angle_bracket_angle_bracket_left_pipe = .{ .prec = .{ .group = .bitwise_shift, .assoc = Assoc.none },               .tag = .shl_sat },
+    .angle_bracket_angle_bracket_right =     .{ .prec = .{ .group = .bitwise_shift, .assoc = Assoc.none },               .tag = .shr },
+
+    .plus =                                  .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .add },
+    .minus =                                 .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .sub },
+    .plus_plus =                             .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .array_cat },
+    .plus_percent =                          .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .add_wrap },
+    .minus_percent =                         .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .sub_wrap },
+    .plus_pipe =                             .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .add_sat },
+    .minus_pipe =                            .{ .prec = .{ .group = .arithmetic_sum },                                   .tag = .sub_sat },
+
+    .pipe_pipe =                             .{ .prec = .{ .group = .arithmetic_product_chainable },                     .tag = .merge_error_sets },
+    .asterisk =                              .{ .prec = .{ .group = .arithmetic_product_chainable },                     .tag = .mul },
+    .slash =                                 .{ .prec = .{ .group = .arithmetic_product_chainable },                     .tag = .div },
+    .asterisk_percent =                      .{ .prec = .{ .group = .arithmetic_product_chainable },                     .tag = .mul_wrap },
+    .asterisk_pipe =                         .{ .prec = .{ .group = .arithmetic_product_chainable },                     .tag = .mul_sat },
+
+    .percent =                               .{ .prec = .{ .group = .arithmetic_mod_nonchainable, .assoc = Assoc.none }, .tag = .mod },
+    // zig fmt: on
 });
 
-fn parseExprPrecedence(p: *Parse, min_prec: i32) Error!?Node.Index {
-    assert(min_prec >= 0);
+fn parseExprPrecedence(p: *Parse, min_exc_prec: PrecClass, prev_operator_token: u32) Error!?Node.Index {
     var node = try p.parsePrefixExpr() orelse return null;
-
-    var banned_prec: i8 = -1;
 
     while (true) {
         const tok_tag = p.tokenTag(p.tok_i);
-        const info = operTable[@as(usize, @intCast(@backingInt(tok_tag)))];
-        if (info.prec < min_prec) {
+        const info = operTable[@backingInt(tok_tag)];
+
+        const rel = info.prec.cmp(min_exc_prec) orelse b: {
+            const prev_op_tok_tag = p.tokenTag(prev_operator_token);
+            const prev_op_info = operTable[@backingInt(prev_op_tok_tag)];
+            const v0_17_rel = prev_op_info.prec.v0_17_cmp(info.prec);
+            try p.warnMsg(.{
+                .tag = .ambiguous_operator_precedence,
+                .is_note = false,
+                .token = p.tok_i,
+                .extra = .{
+                    .offset = p.tok_i - prev_operator_token,
+                },
+            });
+            try p.warnMsg(.{
+                .tag = .previous_ambiguous_operator,
+                .is_note = true,
+                .token = prev_operator_token,
+            });
+            if (v0_17_rel == .gt or v0_17_rel == .eq) {
+                try p.warnMsg(.{
+                    .tag = .hint_operator_precedence_left,
+                    .is_note = true,
+                    .token = p.tok_i,
+                    .extra = .{
+                        .offset = p.tok_i - prev_operator_token,
+                    },
+                });
+            } else {
+                try p.warnMsg(.{
+                    .tag = .hint_operator_precedence_right,
+                    .is_note = true,
+                    .token = p.tok_i,
+                    .extra = .{
+                        .offset = p.tok_i - prev_operator_token,
+                    },
+                });
+            }
+            // Use the old precedence rules to construct the tree to ease automatic fixups
+            break :b info.prec.v0_17_cmp(min_exc_prec);
+        };
+
+        if (rel == .lt) {
             break;
         }
-        if (info.prec == banned_prec) {
-            return p.fail(.chained_comparison_operators);
+
+        if (min_exc_prec.group == info.prec.group and min_exc_prec.assoc == .none and info.prec.assoc == .none) {
+            if (info.prec.group == .comparison) {
+                try p.warn(.chained_comparison_operators);
+            } else {
+                try p.warnMsg(.{
+                    .tag = .illegal_chained_operators,
+                    .is_note = false,
+                    .token = p.tok_i,
+                    .extra = .{
+                        .offset = p.tok_i - prev_operator_token,
+                    },
+                });
+                try p.warnMsg(.{
+                    .tag = .previous_ambiguous_operator,
+                    .is_note = true,
+                    .token = prev_operator_token,
+                });
+                try p.warnMsg(.{
+                    .tag = .hint_operator_precedence_left,
+                    .is_note = true,
+                    .token = p.tok_i,
+                    .extra = .{
+                        .offset = p.tok_i - prev_operator_token,
+                    },
+                });
+            }
+        }
+
+        if (rel == .eq) {
+            break;
         }
 
         const oper_token = p.nextToken();
@@ -1984,7 +2183,7 @@ fn parseExprPrecedence(p: *Parse, min_prec: i32) Error!?Node.Index {
             }
         }
 
-        const rhs = try p.parseExprPrecedence(info.prec + 1) orelse {
+        const rhs = try p.parseExprPrecedence(info.prec, oper_token) orelse {
             try p.warn(.expected_expr);
             return node;
         };
@@ -1994,24 +2193,11 @@ fn parseExprPrecedence(p: *Parse, min_prec: i32) Error!?Node.Index {
             .main_token = oper_token,
             .data = .{ .node_and_node = .{ node, rhs } },
         });
-
-        if (info.assoc == Assoc.none) {
-            banned_prec = info.prec;
-        }
     }
 
     return node;
 }
 
-/// PrefixExpr <- PrefixOp* PrimaryExpr / !PrefixOp
-///
-/// PrefixOp
-///     <- EXCLAMATIONMARK
-///      / MINUS
-///      / TILDE
-///      / MINUSPERCENT
-///      / AMPERSAND
-///      / KEYWORD_try
 fn parsePrefixExpr(p: *Parse) Error!?Node.Index {
     const tag: Node.Tag = switch (p.tokenTag(p.tok_i)) {
         .bang => .bool_not,
@@ -2033,28 +2219,6 @@ fn expectPrefixExpr(p: *Parse) Error!Node.Index {
     return try p.parsePrefixExpr() orelse return p.fail(.expected_prefix_expr);
 }
 
-/// TypeExpr <- PrefixTypeOp* !PrefixTypeOpPrefix ErrorUnionExpr
-///
-/// PrefixTypeOp
-///     <- QUESTIONMARK
-///      / KEYWORD_anyframe MINUSRARROW
-///      / (ManyPtrTypeStart / SliceTypeStart) PtrMods
-///      / SinglePtrTypeStart SinglePtrMods
-///      / ArrayTypeStart
-///
-/// PrefixTypeOpPrefix
-///     <- QUESTIONMARK
-///      / KEYWORD_anyframe MINUSRARROW
-///      / LBRACKET
-///      / ASTERISK
-///
-/// SliceTypeStart <- LBRACKET (COLON Expr)? RBRACKET
-///
-/// SinglePtrTypeStart <- ASTERISK
-///
-/// ManyPtrTypeStart <- LBRACKET ASTERISK (LETTERC / COLON Expr)? RBRACKET
-///
-/// ArrayTypeStart <- LBRACKET !ASTERISK Expr (COLON Expr)? RBRACKET
 fn parseTypeExpr(p: *Parse) Error!?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .question_mark => return try p.addNode(.{
@@ -2252,18 +2416,6 @@ fn expectTypeExpr(p: *Parse) Error!Node.Index {
     return try p.parseTypeExpr() orelse return p.fail(.expected_type_expr);
 }
 
-/// PrimaryExpr
-///     <- AsmExpr
-///      / IfExpr
-///      / KEYWORD_break BreakLabel? Expr?
-///      / KEYWORD_comptime Expr
-///      / KEYWORD_nosuspend Expr
-///      / KEYWORD_continue BreakLabel? Expr?
-///      / KEYWORD_resume Expr
-///      / KEYWORD_return Expr?
-///      / BlockLabel? LoopExpr
-///      / Block
-///      / CurlySuffixExpr
 fn parsePrimaryExpr(p: *Parse) !?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .keyword_asm => return try p.expectAsmExpr(),
@@ -2356,7 +2508,6 @@ fn parsePrimaryExpr(p: *Parse) !?Node.Index {
     }
 }
 
-/// Block <- LBRACE BlockStatement* RBRACE
 fn parseBlock(p: *Parse) !?Node.Index {
     const lbrace = p.eatToken(.l_brace) orelse return null;
     const scratch_top = p.scratch.items.len;
@@ -2387,11 +2538,6 @@ fn parseBlock(p: *Parse) !?Node.Index {
     }
 }
 
-/// ForPrefix <- KEYWORD_for LPAREN ForInput (COMMA ForInput)* COMMA? RPAREN ForPayload
-///
-/// ForInput <- Expr (DOT2 Expr?)?
-///
-/// ForPayload <- PIPE ASTERISK? IDENTIFIER (COMMA ASTERISK? IDENTIFIER)* PIPE
 fn forPrefix(p: *Parse) Error!usize {
     const start = p.scratch.items.len;
     _ = try p.expectToken(.l_paren);
@@ -2447,9 +2593,6 @@ fn forPrefix(p: *Parse) Error!usize {
     return inputs;
 }
 
-/// WhilePrefix <- KEYWORD_while LPAREN Expr RPAREN PtrPayload? WhileContinueExpr?
-///
-/// WhileExpr <- WhilePrefix Expr (KEYWORD_else Payload? Expr)? !ExprSuffi
 fn expectWhileExpr(p: *Parse) !Node.Index {
     const while_token = p.assertToken(.keyword_while);
     _ = try p.expectToken(.l_paren);
@@ -2616,7 +2759,6 @@ fn parseCurlySuffixExpr(p: *Parse) !?Node.Index {
     }
 }
 
-/// ErrorUnionExpr <- SuffixExpr (EXCLAMATIONMARK TypeExpr / !EXCLAMATIONMARK)
 fn parseErrorUnionExpr(p: *Parse) !?Node.Index {
     const suffix_expr = try p.parseSuffixExpr() orelse return null;
     const bang = p.eatToken(.bang) orelse return suffix_expr;
@@ -2630,7 +2772,6 @@ fn parseErrorUnionExpr(p: *Parse) !?Node.Index {
     });
 }
 
-/// SuffixExpr <- PrimaryTypeExpr SuffixOp* !SuffixOpPrefix
 fn parseSuffixExpr(p: *Parse) !?Node.Index {
     var res = try p.parsePrimaryTypeExpr() orelse return null;
     while (try p.parseSuffixOp(res)) |suffix_op| {
@@ -2639,46 +2780,6 @@ fn parseSuffixExpr(p: *Parse) !?Node.Index {
     return res;
 }
 
-/// PrimaryTypeExpr
-///     <- BUILTINIDENTIFIER FnCallArguments
-///      / CHAR_LITERAL
-///      / ContainerDecl
-///      / DOT IDENTIFIER
-///      / DOT InitList
-///      / ErrorSetDecl
-///      / FnProto
-///      / GroupedExpr
-///      / LabeledTypeExpr
-///      / IDENTIFIER
-///      / IfTypeExpr
-///      / KEYWORD_comptime TypeExpr
-///      / KEYWORD_error DOT IDENTIFIER
-///      / KEYWORD_anyframe
-///      / KEYWORD_unreachable
-///      / NUMBERLITERAL
-///      / STRINGLITERAL
-///
-/// ContainerDecl <- (KEYWORD_extern / KEYWORD_packed)? ContainerDeclAuto
-///
-/// ContainerDeclAuto <- ContainerDeclType LBRACE ContainerMembers RBRACE
-///
-/// InitList
-///     <- LBRACE FieldInit (COMMA FieldInit)* COMMA? RBRACE
-///      / LBRACE Expr (COMMA Expr)* COMMA? RBRACE
-///      / LBRACE RBRACE
-///
-/// ErrorSetDecl <- KEYWORD_error LBRACE IdentifierList RBRACE
-///
-/// GroupedExpr <- LPAREN Expr RPAREN
-///
-/// IfTypeExpr <- IfPrefix TypeExpr (KEYWORD_else Payload? TypeExpr)? !ExprSuffix
-///
-/// LabeledTypeExpr
-///     <- BlockLabel Block
-///      / BlockLabel? LoopTypeExpr
-///      / BlockLabel? SwitchExpr
-///
-/// LoopTypeExpr <- KEYWORD_inline? (ForTypeExpr / WhileTypeExpr)
 fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .char_literal => return try p.addNode(.{
@@ -2807,12 +2908,12 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                 .identifier => {
                     p.tok_i += 1;
                     return try p.addNode(.{
-                        .tag = .enum_literal,
-                        .main_token = p.nextToken(), // identifier
-                        .data = undefined,
-                    });
-                },
-                .l_brace => {
+                    .tag = .enum_literal,
+                    .main_token = p.nextToken(), // identifier
+                    .data = undefined,
+                });
+            },
+            .l_brace => {
                     const lbrace = p.tok_i + 1;
                     p.tok_i = lbrace + 1;
 
@@ -2824,19 +2925,19 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                     // If there are 0, 1, or 2 items, we can use ArrayInitDotTwo/StructInitDotTwo;
                     // otherwise we use the full ArrayInitDot/StructInitDot.
 
-                    const scratch_top = p.scratch.items.len;
-                    defer p.scratch.shrinkRetainingCapacity(scratch_top);
-                    const opt_field_init = try p.parseFieldInit();
-                    if (opt_field_init) |field_init| {
-                        try p.scratch.append(p.gpa, field_init);
-                        while (true) {
-                            switch (p.tokenTag(p.tok_i)) {
-                                .comma => p.tok_i += 1,
-                                .r_brace => {
-                                    p.tok_i += 1;
-                                    break;
-                                },
-                                .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
+                const scratch_top = p.scratch.items.len;
+                defer p.scratch.shrinkRetainingCapacity(scratch_top);
+                const opt_field_init = try p.parseFieldInit();
+                if (opt_field_init) |field_init| {
+                    try p.scratch.append(p.gpa, field_init);
+                    while (true) {
+                        switch (p.tokenTag(p.tok_i)) {
+                            .comma => p.tok_i += 1,
+                            .r_brace => {
+                                p.tok_i += 1;
+                                break;
+                            },
+                            .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
                                 // Likely just a missing comma; give error but continue parsing.
                                 else => try p.warn(.expected_comma_after_initializer),
                             }
@@ -2849,26 +2950,26 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                             if (p.eatToken(.r_brace)) |_| break;
                             const next = try p.expectFieldInit();
                             try p.scratch.append(p.gpa, next);
-                        }
-                        const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
-                        const inits = p.scratch.items[scratch_top..];
-                        std.debug.assert(inits.len != 0);
-                        if (inits.len <= 2) {
-                            return try p.addNode(.{
-                                .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
-                                .main_token = lbrace,
-                                .data = .{ .opt_node_and_opt_node = .{
-                                    if (inits.len >= 1) .fromOptional(inits[0]) else .none,
-                                    if (inits.len >= 2) .fromOptional(inits[1]) else .none,
-                                } },
-                            });
-                        } else {
-                            return try p.addNode(.{
-                                .tag = if (comma) .struct_init_dot_comma else .struct_init_dot,
-                                .main_token = lbrace,
-                                .data = .{ .extra_range = try p.listToSpan(inits) },
-                            });
-                        }
+                    }
+                    const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
+                    const inits = p.scratch.items[scratch_top..];
+                    std.debug.assert(inits.len != 0);
+                    if (inits.len <= 2) {
+                        return try p.addNode(.{
+                            .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
+                            .main_token = lbrace,
+                            .data = .{ .opt_node_and_opt_node = .{
+                                if (inits.len >= 1) .fromOptional(inits[0]) else .none,
+                                if (inits.len >= 2) .fromOptional(inits[1]) else .none,
+                            } },
+                        });
+                    } else {
+                        return try p.addNode(.{
+                            .tag = if (comma) .struct_init_dot_comma else .struct_init_dot,
+                            .main_token = lbrace,
+                            .data = .{ .extra_range = try p.listToSpan(inits) },
+                        });
+                    }
                     }
 
                     while (true) {
@@ -2879,36 +2980,36 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                         if (p.eatToken(.r_brace)) |_| break;
                         const elem_init = try p.expectExpr();
                         try p.scratch.append(p.gpa, elem_init);
-                        switch (p.tokenTag(p.tok_i)) {
-                            .comma => p.tok_i += 1,
-                            .r_brace => {
-                                p.tok_i += 1;
-                                break;
-                            },
-                            .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
-                            // Likely just a missing comma; give error but continue parsing.
-                            else => try p.warn(.expected_comma_after_initializer),
-                        }
+                    switch (p.tokenTag(p.tok_i)) {
+                        .comma => p.tok_i += 1,
+                        .r_brace => {
+                            p.tok_i += 1;
+                            break;
+                        },
+                        .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
+                        // Likely just a missing comma; give error but continue parsing.
+                        else => try p.warn(.expected_comma_after_initializer),
                     }
-                    const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
-                    const inits = p.scratch.items[scratch_top..];
-                    if (inits.len <= 2) {
-                        return try p.addNode(.{
-                            .tag = if (inits.len == 0)
-                                .struct_init_dot_two
-                            else if (comma) .array_init_dot_two_comma else .array_init_dot_two,
-                            .main_token = lbrace,
-                            .data = .{ .opt_node_and_opt_node = .{
-                                if (inits.len >= 1) inits[0].toOptional() else .none,
-                                if (inits.len >= 2) inits[1].toOptional() else .none,
-                            } },
-                        });
-                    } else {
-                        return try p.addNode(.{
-                            .tag = if (comma) .array_init_dot_comma else .array_init_dot,
-                            .main_token = lbrace,
-                            .data = .{ .extra_range = try p.listToSpan(inits) },
-                        });
+                }
+                const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
+                const inits = p.scratch.items[scratch_top..];
+                if (inits.len <= 2) {
+                    return try p.addNode(.{
+                        .tag = if (inits.len == 0)
+                            .struct_init_dot_two
+                        else if (comma) .array_init_dot_two_comma else .array_init_dot_two,
+                        .main_token = lbrace,
+                        .data = .{ .opt_node_and_opt_node = .{
+                            if (inits.len >= 1) inits[0].toOptional() else .none,
+                            if (inits.len >= 2) inits[1].toOptional() else .none,
+                        } },
+                    });
+                } else {
+                    return try p.addNode(.{
+                        .tag = if (comma) .array_init_dot_comma else .array_init_dot,
+                        .main_token = lbrace,
+                        .data = .{ .extra_range = try p.listToSpan(inits) },
+                    });
                     }
                 },
                 else => return null,
@@ -2971,9 +3072,6 @@ fn expectPrimaryTypeExpr(p: *Parse) !Node.Index {
     return try p.parsePrimaryTypeExpr() orelse return p.fail(.expected_primary_type_expr);
 }
 
-/// WhilePrefix <- KEYWORD_while LPAREN Expr RPAREN PtrPayload? WhileContinueExpr?
-///
-/// WhileTypeExpr <- WhilePrefix TypeExpr (KEYWORD_else Payload? TypeExpr / !KEYWORD_else)
 fn expectWhileTypeExpr(p: *Parse) !Node.Index {
     const while_token = p.assertToken(.keyword_while);
     _ = try p.expectToken(.l_paren);
@@ -3023,7 +3121,6 @@ fn expectWhileTypeExpr(p: *Parse) !Node.Index {
     });
 }
 
-/// SwitchExpr <- KEYWORD_switch LPAREN Expr RPAREN LBRACE SwitchProngList RBRACE
 fn parseSwitchExpr(p: *Parse, is_labeled: bool) !?Node.Index {
     const switch_token = p.eatToken(.keyword_switch) orelse return null;
     return try p.expectSwitchSuffix(if (is_labeled) switch_token - 2 else switch_token);
@@ -3062,19 +3159,6 @@ fn expectSwitchSuffix(p: *Parse, main_token: TokenIndex) !Node.Index {
     });
 }
 
-/// AsmExpr <- KEYWORD_asm KEYWORD_volatile? LPAREN Expr AsmOutput? RPAREN
-///
-/// AsmOutput <- COLON AsmOutputList AsmInput?
-///
-/// AsmInput <- COLON AsmInputList AsmClobbers?
-///
-/// AsmClobbers <- COLON Expr
-///
-/// StringList <- (STRINGLITERAL COMMA)* STRINGLITERAL?
-///
-/// AsmOutputList <- (AsmOutputItem COMMA)* AsmOutputItem?
-///
-/// AsmInputList <- (AsmInputItem COMMA)* AsmInputItem?
 fn expectAsmExpr(p: *Parse) !Node.Index {
     const asm_token = p.assertToken(.keyword_asm);
     _ = p.eatToken(.keyword_volatile);
@@ -3144,7 +3228,6 @@ fn expectAsmExpr(p: *Parse) !Node.Index {
     });
 }
 
-/// AsmOutputItem <- LBRACKET IDENTIFIER RBRACKET STRINGLITERALSINGLE LPAREN (MINUSRARROW TypeExpr / IDENTIFIER) RPAREN
 fn parseAsmOutputItem(p: *Parse) !?Node.Index {
     _ = p.eatToken(.l_bracket) orelse return null;
     const identifier = try p.expectToken(.identifier);
@@ -3170,7 +3253,6 @@ fn parseAsmOutputItem(p: *Parse) !?Node.Index {
     });
 }
 
-/// AsmInputItem <- LBRACKET IDENTIFIER RBRACKET STRINGLITERALSINGLE LPAREN Expr RPAREN
 fn parseAsmInputItem(p: *Parse) !?Node.Index {
     _ = p.eatToken(.l_bracket) orelse return null;
     const identifier = try p.expectToken(.identifier);
@@ -3189,17 +3271,14 @@ fn parseAsmInputItem(p: *Parse) !?Node.Index {
     });
 }
 
-/// BreakLabel <- COLON IDENTIFIER
 fn parseBreakLabel(p: *Parse) Error!OptionalTokenIndex {
     return if (p.eatTokens(&.{ .colon, .identifier })) |i| .fromToken(i + 1) else .none;
 }
 
-/// BlockLabel <- IDENTIFIER COLON
 fn parseBlockLabel(p: *Parse) ?TokenIndex {
     return p.eatTokens(&.{ .identifier, .colon });
 }
 
-/// FieldInit <- DOT IDENTIFIER EQUAL Expr
 fn parseFieldInit(p: *Parse) !?Node.Index {
     if (p.eatTokens(&.{ .period, .identifier, .equal })) |_| {
         return try p.expectExpr();
@@ -3214,7 +3293,6 @@ fn expectFieldInit(p: *Parse) !Node.Index {
     return p.fail(.expected_initializer);
 }
 
-/// WhileContinueExpr <- COLON LPAREN AssignExpr RPAREN
 fn parseWhileContinueExpr(p: *Parse) !?Node.Index {
     _ = p.eatToken(.colon) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -3223,7 +3301,6 @@ fn parseWhileContinueExpr(p: *Parse) !?Node.Index {
     return node;
 }
 
-/// LinkSection <- KEYWORD_linksection LPAREN Expr RPAREN
 fn parseLinkSection(p: *Parse) !?Node.Index {
     _ = p.eatToken(.keyword_linksection) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -3232,7 +3309,6 @@ fn parseLinkSection(p: *Parse) !?Node.Index {
     return expr_node;
 }
 
-/// CallConv <- KEYWORD_callconv LPAREN Expr RPAREN
 fn parseCallconv(p: *Parse) !?Node.Index {
     _ = p.eatToken(.keyword_callconv) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -3241,7 +3317,6 @@ fn parseCallconv(p: *Parse) !?Node.Index {
     return expr_node;
 }
 
-/// AddrSpace <- KEYWORD_addrspace LPAREN Expr RPAREN
 fn parseAddrSpace(p: *Parse) !?Node.Index {
     _ = p.eatToken(.keyword_addrspace) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -3253,12 +3328,6 @@ fn parseAddrSpace(p: *Parse) !?Node.Index {
 /// This function can return null nodes and then still return nodes afterwards,
 /// such as in the case of anytype and `...`. Caller must look for rparen to find
 /// out when there are no more param decls left.
-///
-/// ParamDecl <- doc_comment? (KEYWORD_noalias / KEYWORD_comptime / !KEYWORD_comptime) (IDENTIFIER COLON / !(IDENTIFIER COLON)) ParamType
-///
-/// ParamType
-///     <- KEYWORD_anytype
-///      / TypeExpr
 fn expectParamDecl(p: *Parse) !?Node.Index {
     _ = try p.eatDocComments();
     switch (p.tokenTag(p.tok_i)) {
@@ -3277,7 +3346,6 @@ fn expectParamDecl(p: *Parse) !?Node.Index {
     }
 }
 
-/// Payload <- PIPE IDENTIFIER PIPE
 fn parsePayload(p: *Parse) Error!OptionalTokenIndex {
     _ = p.eatToken(.pipe) orelse return .none;
     const identifier = try p.expectToken(.identifier);
@@ -3285,7 +3353,6 @@ fn parsePayload(p: *Parse) Error!OptionalTokenIndex {
     return .fromToken(identifier);
 }
 
-/// PtrPayload <- PIPE ASTERISK? IDENTIFIER PIPE
 fn parsePtrPayload(p: *Parse) Error!OptionalTokenIndex {
     _ = p.eatToken(.pipe) orelse return .none;
     _ = p.eatToken(.asterisk);
@@ -3295,8 +3362,6 @@ fn parsePtrPayload(p: *Parse) Error!OptionalTokenIndex {
 }
 
 /// Returns the first identifier token, if any.
-///
-/// PtrIndexPayload <- PIPE ASTERISK? IDENTIFIER (COMMA IDENTIFIER)? PIPE
 fn parsePtrIndexPayload(p: *Parse) Error!OptionalTokenIndex {
     _ = p.eatToken(.pipe) orelse return .none;
     _ = p.eatToken(.asterisk);
@@ -3392,7 +3457,6 @@ fn parseSwitchProng(p: *Parse) !?Node.Index {
     }
 }
 
-/// SwitchItem <- Expr (DOT3 Expr)?
 fn parseSwitchItem(p: *Parse) !?Node.Index {
     const expr = try p.parseExpr() orelse return null;
 
@@ -3420,22 +3484,6 @@ const PtrModifiers = struct {
     bit_range_end: Node.OptionalIndex,
 };
 
-/// PtrMods
-///    <- PtrMod* ByteAlign? PtrMod* AddrSpace? PtrMod*
-///     / PtrMod* AddrSpace? PtrMod* ByteAlign? PtrMod*
-///
-/// SinglePtrMods
-///    <- PtrMod* BitAlign? PtrMod* AddrSpace? PtrMod*
-///     / PtrMod* AddrSpace? PtrMod* BitAlign? PtrMod*
-///
-/// PtrMod
-///     <- KEYWORD_allowzero
-///      / KEYWORD_const
-///      / KEYWORD_volatile
-///
-/// AddrSpace <- KEYWORD_addrspace LPAREN Expr RPAREN
-/// ByteAlign <- KEYWORD_align LPAREN Expr RPAREN
-/// BitAlign <- KEYWORD_align LPAREN Expr (COLON Expr COLON Expr)? RPAREN
 fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !PtrModifiers {
     var result: PtrModifiers = .{
         .align_node = .none,
@@ -3479,16 +3527,6 @@ fn parsePtrModifiers(p: *Parse, align_type: enum { bit_align, byte_align }) !Ptr
     }
 }
 
-/// SuffixOp
-///     <- LBRACKET Expr (DOT2 Expr? (COLON Expr)?)? RBRACKET
-///      / DOT IDENTIFIER
-///      / DOTASTERISK
-///      / DOT QUESTIONMARK
-///      / FnCallArguments
-///
-/// FnCallArguments <- LPAREN ExprList RPAREN
-///
-/// ExprList <- (Expr COMMA)* Expr?
 fn parseSuffixOp(p: *Parse, lhs: Node.Index) !?Node.Index {
     switch (p.tokenTag(p.tok_i)) {
         .l_bracket => {
@@ -3623,14 +3661,6 @@ fn parseSuffixOp(p: *Parse, lhs: Node.Index) !?Node.Index {
 }
 
 /// Caller must have already verified the first token.
-///
-/// ContainerDeclAuto <- ContainerDeclType LBRACE ContainerMembers RBRACE
-///
-/// ContainerDeclType
-///     <- KEYWORD_struct (LPAREN Expr RPAREN)?
-///      / KEYWORD_opaque
-///      / KEYWORD_enum (LPAREN Expr RPAREN)?
-///      / KEYWORD_union (LPAREN (KEYWORD_enum (LPAREN Expr RPAREN)? / Expr) RPAREN)?
 fn expectContainerDeclAuto(p: *Parse) !Node.Index {
     const main_token = p.nextToken();
     const arg_expr = switch (p.tokenTag(main_token)) {
@@ -3784,8 +3814,6 @@ fn parseCStyleContainer(p: *Parse) Error!bool {
 }
 
 /// Holds temporary data until we are ready to construct the full ContainerDecl AST node.
-///
-/// ByteAlign <- KEYWORD_align LPAREN Expr RPAREN
 fn parseByteAlign(p: *Parse) !?Node.Index {
     _ = p.eatToken(.keyword_align) orelse return null;
     _ = try p.expectToken(.l_paren);
@@ -3794,7 +3822,6 @@ fn parseByteAlign(p: *Parse) !?Node.Index {
     return expr;
 }
 
-/// SwitchProngList <- (SwitchProng COMMA)* SwitchProng?
 fn parseSwitchProngList(p: *Parse) !Node.SubRange {
     const scratch_top = p.scratch.items.len;
     defer p.scratch.shrinkRetainingCapacity(scratch_top);
@@ -3815,7 +3842,6 @@ fn parseSwitchProngList(p: *Parse) !Node.SubRange {
     return p.listToSpan(p.scratch.items[scratch_top..]);
 }
 
-/// ParamDeclList <- (ParamDecl COMMA)* (ParamDecl / DOT3 COMMA?)?
 fn parseParamDeclList(p: *Parse) !SmallSpan {
     _ = try p.expectToken(.l_paren);
     const scratch_top = p.scratch.items.len;
@@ -3852,9 +3878,6 @@ fn parseParamDeclList(p: *Parse) !SmallSpan {
     };
 }
 
-/// FnCallArguments <- LPAREN ExprList RPAREN
-///
-/// ExprList <- (Expr COMMA)* Expr?
 fn expectBuiltinCall(p: *Parse) !Node.Index {
     const builtin_token = p.assertToken(.builtin);
     _ = p.eatToken(.l_paren) orelse {
@@ -3903,11 +3926,6 @@ fn expectBuiltinCall(p: *Parse) !Node.Index {
     }
 }
 
-/// IfExpr <- IfPrefix Expr (KEYWORD_else Payload? Expr / !KEYWORD_else)
-///
-/// IfTypeExpr <- IfPrefix TypeExpr (KEYWORD_else Payload? TypeExpr / !KEYWORD_else)
-///
-/// IfPrefix <- KEYWORD_if LPAREN Expr RPAREN PtrPayload?
 fn expectIf(p: *Parse, comptime bodyParseFn: fn (p: *Parse) Error!Node.Index) !Node.Index {
     const if_token = p.assertToken(.keyword_if);
     _ = try p.expectToken(.l_paren);
@@ -3941,9 +3959,6 @@ fn expectIf(p: *Parse, comptime bodyParseFn: fn (p: *Parse) Error!Node.Index) !N
     });
 }
 
-/// ForExpr <- ForPrefix Expr (KEYWORD_else Expr / !KEYWORD_else)
-///
-/// ForTypeExpr <- ForPrefix TypeExpr (KEYWORD_else TypeExpr / !KEYWORD_else)
 fn expectFor(p: *Parse, comptime bodyParseFn: fn (p: *Parse) Error!Node.Index) !Node.Index {
     const for_token = p.assertToken(.keyword_for);
 
