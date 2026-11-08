@@ -311,9 +311,9 @@ const FieldState = union(enum) {
     /// No fields have been seen.
     none,
     /// Currently parsing fields.
-        seen,
-        /// Saw fields and then a declaration after them.
-        /// Payload is first token of previous declaration.
+    seen,
+    /// Saw fields and then a declaration after them.
+    /// Payload is first token of previous declaration.
     end: Node.Index,
     /// There was a declaration between fields, don't report more errors.
     err,
@@ -2286,8 +2286,12 @@ fn parseTypeExpr(p: *Parse) Error!?Node.Index {
                 _ = p.nextToken();
                 var sentinel: ?Node.Index = null;
                 if (p.eatToken(.identifier)) |ident| {
-                    const ident_slice = p.source[p.tokenStart(ident)..p.tokenStart(ident + 1)];
-                    if (!std.mem.eql(u8, std.mem.trimEnd(u8, ident_slice, &std.ascii.whitespace), "c")) {
+                    const ident_start: usize = p.tokenStart(ident);
+                    const next = ident_start + 1;
+                    const continues_identifier = next < p.source.len and
+                        (std.ascii.isAlphanumeric(p.source[next]) or p.source[next] == '_');
+                    const is_c = p.source[ident_start] == 'c' and !continues_identifier;
+                    if (!is_c) {
                         p.tok_i -= 1;
                     }
                 } else if (p.eatToken(.colon)) |_| {
@@ -2816,9 +2820,15 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
         .keyword_if => return try p.expectIf(expectTypeExpr),
         .keyword_switch => return try p.expectSwitchExpr(false),
 
+        .keyword_bitpack,
         .keyword_extern,
+        => {
+            p.tok_i += 1;
+            return try p.expectContainerDeclAuto();
+        },
         .keyword_packed,
         => {
+            try p.warnExpected(.keyword_bitpack);
             p.tok_i += 1;
             return try p.expectContainerDeclAuto();
         },
@@ -2908,12 +2918,12 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                 .identifier => {
                     p.tok_i += 1;
                     return try p.addNode(.{
-                    .tag = .enum_literal,
-                    .main_token = p.nextToken(), // identifier
-                    .data = undefined,
-                });
-            },
-            .l_brace => {
+                        .tag = .enum_literal,
+                        .main_token = p.nextToken(), // identifier
+                        .data = undefined,
+                    });
+                },
+                .l_brace => {
                     const lbrace = p.tok_i + 1;
                     p.tok_i = lbrace + 1;
 
@@ -2925,19 +2935,19 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                     // If there are 0, 1, or 2 items, we can use ArrayInitDotTwo/StructInitDotTwo;
                     // otherwise we use the full ArrayInitDot/StructInitDot.
 
-                const scratch_top = p.scratch.items.len;
-                defer p.scratch.shrinkRetainingCapacity(scratch_top);
-                const opt_field_init = try p.parseFieldInit();
-                if (opt_field_init) |field_init| {
-                    try p.scratch.append(p.gpa, field_init);
-                    while (true) {
-                        switch (p.tokenTag(p.tok_i)) {
-                            .comma => p.tok_i += 1,
-                            .r_brace => {
-                                p.tok_i += 1;
-                                break;
-                            },
-                            .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
+                    const scratch_top = p.scratch.items.len;
+                    defer p.scratch.shrinkRetainingCapacity(scratch_top);
+                    const opt_field_init = try p.parseFieldInit();
+                    if (opt_field_init) |field_init| {
+                        try p.scratch.append(p.gpa, field_init);
+                        while (true) {
+                            switch (p.tokenTag(p.tok_i)) {
+                                .comma => p.tok_i += 1,
+                                .r_brace => {
+                                    p.tok_i += 1;
+                                    break;
+                                },
+                                .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
                                 // Likely just a missing comma; give error but continue parsing.
                                 else => try p.warn(.expected_comma_after_initializer),
                             }
@@ -2950,26 +2960,26 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                             if (p.eatToken(.r_brace)) |_| break;
                             const next = try p.expectFieldInit();
                             try p.scratch.append(p.gpa, next);
-                    }
-                    const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
-                    const inits = p.scratch.items[scratch_top..];
-                    std.debug.assert(inits.len != 0);
-                    if (inits.len <= 2) {
-                        return try p.addNode(.{
-                            .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
-                            .main_token = lbrace,
-                            .data = .{ .opt_node_and_opt_node = .{
-                                if (inits.len >= 1) .fromOptional(inits[0]) else .none,
-                                if (inits.len >= 2) .fromOptional(inits[1]) else .none,
-                            } },
-                        });
-                    } else {
-                        return try p.addNode(.{
-                            .tag = if (comma) .struct_init_dot_comma else .struct_init_dot,
-                            .main_token = lbrace,
-                            .data = .{ .extra_range = try p.listToSpan(inits) },
-                        });
-                    }
+                        }
+                        const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
+                        const inits = p.scratch.items[scratch_top..];
+                        std.debug.assert(inits.len != 0);
+                        if (inits.len <= 2) {
+                            return try p.addNode(.{
+                                .tag = if (comma) .struct_init_dot_two_comma else .struct_init_dot_two,
+                                .main_token = lbrace,
+                                .data = .{ .opt_node_and_opt_node = .{
+                                    if (inits.len >= 1) .fromOptional(inits[0]) else .none,
+                                    if (inits.len >= 2) .fromOptional(inits[1]) else .none,
+                                } },
+                            });
+                        } else {
+                            return try p.addNode(.{
+                                .tag = if (comma) .struct_init_dot_comma else .struct_init_dot,
+                                .main_token = lbrace,
+                                .data = .{ .extra_range = try p.listToSpan(inits) },
+                            });
+                        }
                     }
 
                     while (true) {
@@ -2980,36 +2990,36 @@ fn parsePrimaryTypeExpr(p: *Parse) !?Node.Index {
                         if (p.eatToken(.r_brace)) |_| break;
                         const elem_init = try p.expectExpr();
                         try p.scratch.append(p.gpa, elem_init);
-                    switch (p.tokenTag(p.tok_i)) {
-                        .comma => p.tok_i += 1,
-                        .r_brace => {
-                            p.tok_i += 1;
-                            break;
-                        },
-                        .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
-                        // Likely just a missing comma; give error but continue parsing.
-                        else => try p.warn(.expected_comma_after_initializer),
+                        switch (p.tokenTag(p.tok_i)) {
+                            .comma => p.tok_i += 1,
+                            .r_brace => {
+                                p.tok_i += 1;
+                                break;
+                            },
+                            .colon, .r_paren, .r_bracket => return p.failExpected(.r_brace),
+                            // Likely just a missing comma; give error but continue parsing.
+                            else => try p.warn(.expected_comma_after_initializer),
+                        }
                     }
-                }
-                const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
-                const inits = p.scratch.items[scratch_top..];
-                if (inits.len <= 2) {
-                    return try p.addNode(.{
-                        .tag = if (inits.len == 0)
-                            .struct_init_dot_two
-                        else if (comma) .array_init_dot_two_comma else .array_init_dot_two,
-                        .main_token = lbrace,
-                        .data = .{ .opt_node_and_opt_node = .{
-                            if (inits.len >= 1) inits[0].toOptional() else .none,
-                            if (inits.len >= 2) inits[1].toOptional() else .none,
-                        } },
-                    });
-                } else {
-                    return try p.addNode(.{
-                        .tag = if (comma) .array_init_dot_comma else .array_init_dot,
-                        .main_token = lbrace,
-                        .data = .{ .extra_range = try p.listToSpan(inits) },
-                    });
+                    const comma = (p.tokenTag(p.tok_i - 2)) == .comma;
+                    const inits = p.scratch.items[scratch_top..];
+                    if (inits.len <= 2) {
+                        return try p.addNode(.{
+                            .tag = if (inits.len == 0)
+                                .struct_init_dot_two
+                            else if (comma) .array_init_dot_two_comma else .array_init_dot_two,
+                            .main_token = lbrace,
+                            .data = .{ .opt_node_and_opt_node = .{
+                                if (inits.len >= 1) inits[0].toOptional() else .none,
+                                if (inits.len >= 2) inits[1].toOptional() else .none,
+                            } },
+                        });
+                    } else {
+                        return try p.addNode(.{
+                            .tag = if (comma) .array_init_dot_comma else .array_init_dot,
+                            .main_token = lbrace,
+                            .data = .{ .extra_range = try p.listToSpan(inits) },
+                        });
                     }
                 },
                 else => return null,
@@ -3329,13 +3339,11 @@ fn parseAddrSpace(p: *Parse) !?Node.Index {
 /// such as in the case of anytype and `...`. Caller must look for rparen to find
 /// out when there are no more param decls left.
 fn expectParamDecl(p: *Parse) !?Node.Index {
+    // Unlike ordinary parameters, the variadic marker cannot have doc comments.
+    if (p.eatToken(.ellipsis3) != null) return null;
     _ = try p.eatDocComments();
     switch (p.tokenTag(p.tok_i)) {
         .keyword_noalias, .keyword_comptime => p.tok_i += 1,
-        .ellipsis3 => {
-            p.tok_i += 1;
-            return null;
-        },
         else => {},
     }
     _ = p.eatTokens(&.{ .identifier, .colon });
