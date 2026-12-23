@@ -16,9 +16,12 @@ const Writer = std.Io.Writer;
 pub const tknzr = @import("tokenizer.zig");
 const Tokenizer = tknzr.Tokenizer;
 
+/// Allocator for everything the tree owns; the baseline parser took this as
+/// a parameter, here the tree keeps it so update() can rebuild in place.
 gpa: Allocator,
 
-/// Source bytes
+/// Source bytes with the trailing NUL sentinel; edits land here (update()
+/// requires the sentinel to be kept).
 bytes: std.ArrayList(u8) = .empty,
 
 /// Convenience mapping into 'bytes'. ReadOnly
@@ -26,10 +29,19 @@ source: [:0]const u8,
 
 tokens: TokenList.Slice,
 nodes: NodeList.Slice,
+/// Owned extra-data list. Lives on the tree rather than the parser so
+/// incremental updates can append to it across edits; `extra_data` below is
+/// its published read view, re-derived only when this list is swapped out
+/// wholesale — never read while the parser is appending.
 xtra_data: std.ArrayList(u32),
 extra_data: []u32,
+/// What to parse: .zig or .zon (the baseline's `Mode`).
 kind: Kind = .zig,
+/// How to parse: .standard tracks nothing; .extended records per-root-decl
+/// checkpoints in root_decl_states for update() to reuse.
 mode: Mode = .standard,
+/// Parse checkpoints for root declarations, in source order; accumulated
+/// only in .extended mode.
 root_decl_states: Parse.InternalStates,
 
 errors: []const Error,
@@ -170,6 +182,8 @@ pub fn toStdAst(self: *Ast) std.zig.Ast {
     };
 }
 
+/// Frees the node-side data update() rebuilds: nodes, extra data, errors,
+/// and root-decl states. Tokens and source bytes survive.
 fn deinitNodesAndRelatedData(ast: *Ast) void {
     const gpa = ast.gpa;
     ast.nodes.deinit(gpa);
@@ -178,12 +192,15 @@ fn deinitNodesAndRelatedData(ast: *Ast) void {
     ast.root_decl_states.deinit(gpa);
 }
 
+/// Frees everything except the source bytes — the state an in-progress
+/// update() preserves across edits.
 fn deinitAllButSourceBytes(ast: *Ast) void {
     const gpa = ast.gpa;
     ast.tokens.deinit(gpa);
     ast.deinitNodesAndRelatedData();
 }
 
+/// Full teardown, including the source bytes; the tree is unusable after.
 pub fn destroy(ast: *Ast) void {
     const gpa = ast.gpa;
     ast.deinitAllButSourceBytes();
@@ -191,7 +208,11 @@ pub fn destroy(ast: *Ast) void {
     ast.* = undefined;
 }
 
+/// What to parse: .zig or .zon. The baseline's `Ast.Mode`, renamed because
+/// `Mode` below occupies that name on a second axis.
 pub const Kind = std.zig.Ast.Mode; // enum { zig, zon };
+/// How to parse: .standard is stateless; .extended records per-root-decl
+/// checkpoints so update() can reuse them.
 pub const Mode = enum { standard, extended };
 
 /// Result shall be freed with .deinit(), takes ownership of the slice
@@ -278,6 +299,9 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
     return ast;
 }
 
+/// Token covering source_index: the last token whose start is <=
+/// source_index (a position between two tokens resolves to the one before).
+/// Binary-searches down to a small window, then walks back linearly.
 pub fn sourceIndexToTokenIndex(tree: *Ast, source_index: usize) Ast.TokenIndex {
     const tokens_start = tree.tokens.items(.start);
 
@@ -313,6 +337,9 @@ pub fn sourceIndexToTokenIndex(tree: *Ast, source_index: usize) Ast.TokenIndex {
     return upper_index;
 }
 
+/// Replaces dst_mal[start..start+len] with the full contents of src_mal,
+/// growing or shrinking dst_mal as needed. Generic over MultiArrayList
+/// element structs.
 fn spliceRange(
     gpa: Allocator,
     comptime T: type,
@@ -367,6 +394,10 @@ fn spliceRange(
     dst_mal.len = dst_slices.len;
 }
 
+/// Bounds of the region an edit touched, as computed by updateTokens and
+/// consumed by reuseRootDecls: byte_lo/byte_hi bracket the retokenized span
+/// (whole lines, hi inclusive), token_lo is the first replaced token and
+/// token_hi the first token after it (exclusive).
 const AffectedIndices = struct {
     byte_lo: u32,
     byte_hi: u32,
@@ -381,7 +412,9 @@ const AffectedIndices = struct {
     };
 };
 
-// .. a bit fancy, a bit taxing on debug builds, but lessens noise
+/// Precomputed add/sub/nop shift for applying a known length change to
+/// indices: the op switch is taxing in debug builds, but every shift site
+/// becomes a single branch instead of a fresh length comparison.
 fn IndexShift() type {
     return struct {
         op: enum {
@@ -416,7 +449,10 @@ fn IndexShift() type {
     };
 }
 
-/// Updates tokens in-place
+/// Retokenizes the whole lines around an edit and splices the new tokens in
+/// place, then shifts every following token start by the byte delta. Returns
+/// the affected bounds, or null when the tree is too small for incremental
+/// surgery to pay off — the caller then rebuilds from scratch.
 fn updateTokens(
     ast: *Ast,
     prev_bytes_len: u32,
@@ -525,6 +561,13 @@ fn updateTokens(
     return result;
 }
 
+/// Applies an edit already made in `bytes` (the caller replaced the range
+/// keeping the NUL sentinel) to tokens and nodes. byte_lo/byte_hi name the
+/// replaced range in OLD-source coordinates; prev_bytes_len is the pre-edit
+/// `bytes.items.len` (sentinel included). Tokens update in place; nodes are
+/// reused (zig + extended, when possible) or recreated. Afterwards the tree
+/// matches a fresh full parse of the edited source; toStdAst() results are
+/// invalidated by any update().
 pub fn update(
     ast: *Ast,
     prev_bytes_len: u32,
@@ -544,6 +587,13 @@ pub fn update(
     ast.* = try createFromBytesArray(ast.gpa, ast.bytes, ast.kind, ast.mode);
 }
 
+/// Reuses the root declarations that end before the edit: finds the last
+/// recorded declaration whose post-parse state precedes indices.token_lo,
+/// truncates the checkpoint list there, rewinds nodes/extra data to its
+/// pre-parse lengths, and reparses only the tail from the stored token
+/// index. Returns false (caller recreates all nodes) when the edit touches
+/// the first declaration, lands after the last recorded one, or fewer than
+/// two checkpoints exist.
 fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
     if (ast.*.root_decl_states.items.len < 2) return false; // Nothing to reuse
     const root_decl_idx = for (ast.*.root_decl_states.items, 0..) |state, root_decl_idx| {
@@ -606,6 +656,8 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
     return true;
 }
 
+/// Frees the node-side data and reparses the whole token list from scratch —
+/// the path for zon trees and the fallback whenever reuseRootDecls declines.
 fn recreateNodes(ast: *Ast) Allocator.Error!void {
     const gpa = ast.gpa;
 
