@@ -4945,6 +4945,43 @@ test "update: string-literal edits match fresh parse" {
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
+test "update: doc-comment tag flips match fresh parse" {
+    var ast = try makeShapeAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // Plain `//` comments emit no token; only doc comments do. So the
+    // `///` <-> `//` flip REMOVES the doc_comment token and `//` -> `//!`
+    // re-adds it as container_doc_comment — the splice must handle the
+    // token-count change. Flips at the file-leading comment: token 0, so
+    // reuseRootDecls declines and nodes are recreated. `//!` is only
+    // valid here — at tok_i == 0 parseRoot eats container_doc_comments;
+    // mid-file they would be unattached-doc-comment errors.
+    const lead = "Doc for the whole fixture.";
+    const at = std.mem.indexOf(u8, ast.source, lead).? - "/// ".len;
+    try editAndUpdate(testing.allocator, &ast, at, at + 3, "//"); // doc_comment token removed
+    try expectMatchesFreshParse(testing.allocator, &ast);
+    try editAndUpdate(testing.allocator, &ast, at, at + 2, "//!"); // container_doc_comment re-added
+    try expectMatchesFreshParse(testing.allocator, &ast);
+    try editAndUpdate(testing.allocator, &ast, at, at + 3, "///"); // doc_comment restored
+
+    // Flips on the doc comment before `const multi` (the second decl):
+    // the first decl's checkpoint precedes the edit, so it is reused and
+    // multi reparses from its pre-doc-comment checkpoint state.
+    const mdoc = std.mem.indexOf(u8, ast.source, "Doc for multi.").? - "/// ".len;
+    try editAndUpdate(testing.allocator, &ast, mdoc, mdoc + 3, "//");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+    // Length change inside the doc comment text (tag unchanged).
+    const at5 = std.mem.indexOf(u8, ast.source, "Doc for multi.").?;
+    try editAndUpdate(testing.allocator, &ast, at5, at5 + "Doc for multi.".len, "Documentation for multi.");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+    try editAndUpdate(testing.allocator, &ast, mdoc, mdoc + 2, "///"); // flip back
+
+    // Flip on the field-level doc comment inside the first decl.
+    const fdoc = std.mem.indexOf(u8, ast.source, "Doc for a field.").? - "/// ".len;
+    try editAndUpdate(testing.allocator, &ast, fdoc, fdoc + 3, "//");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
 test {
     _ = Parse;
     // _ = Render;
