@@ -186,10 +186,18 @@ pub fn toStdAst(self: *Ast) std.zig.Ast {
 /// and root-decl states. Tokens and source bytes survive.
 fn deinitNodesAndRelatedData(ast: *Ast) void {
     const gpa = ast.gpa;
+    // Every deinit here leaves its container undefined, so each field is
+    // reset to empty: the tree must stay destroyable after any failure
+    // path (e.g. an OOM later in update()), not just after destroy().
     ast.nodes.deinit(gpa);
+    ast.nodes = .empty;
     ast.xtra_data.deinit(gpa);
+    ast.xtra_data = .empty;
     gpa.free(ast.errors);
+    ast.errors = &.{};
+    ast.extra_data = &.{}; // borrows xtra_data's buffer; must not outlive it
     ast.root_decl_states.deinit(gpa);
+    ast.root_decl_states = .empty;
 }
 
 /// Frees everything except the source bytes — the state an in-progress
@@ -197,6 +205,7 @@ fn deinitNodesAndRelatedData(ast: *Ast) void {
 fn deinitAllButSourceBytes(ast: *Ast) void {
     const gpa = ast.gpa;
     ast.tokens.deinit(gpa);
+    ast.tokens = .empty; // Slice.deinit leaves undefined; keep destroy() safe
     ast.deinitNodesAndRelatedData();
 }
 
@@ -265,6 +274,7 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
     };
 
     errdefer parser.root_decl_states.deinit(gpa);
+    errdefer parser.extra_data.deinit(gpa); // success moves it into the tree; on failure we own it
 
     defer parser.errors.deinit(gpa);
     defer parser.nodes.deinit(gpa);
@@ -588,6 +598,12 @@ fn updateTokens(
 /// reused (zig + extended, when possible) or recreated. Afterwards the tree
 /// matches a fresh full parse of the edited source; toStdAst() results are
 /// invalidated by any update().
+///
+/// On error, the tree is left tainted: tokens reflect the edited source, but
+/// nodes and root-decl checkpoints may have been truncated or rewound
+/// mid-rebuild. Never use the node API on a tree whose update() failed —
+/// destroy() it (safe after any update() outcome) and re-parse from `bytes`
+/// if you still need an AST.
 pub fn update(
     ast: *Ast,
     prev_bytes_len: u32,
@@ -662,10 +678,12 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
         .zon => try parser.parseZon(),
     }
 
-    gpa.free(ast.*.errors);
-
     const errors = try parser.errors.toOwnedSlice(gpa);
     errdefer gpa.free(errors);
+
+    // Free the old errors only once the replacement is secured: freeing
+    // before the toOwnedSlice above would dangle ast.*.errors on OOM.
+    gpa.free(ast.*.errors);
 
     ast.*.nodes = parser.nodes.toOwnedSlice();
     ast.*.xtra_data = parser.extra_data;
@@ -681,10 +699,7 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
 fn recreateNodes(ast: *Ast) Allocator.Error!void {
     const gpa = ast.gpa;
 
-    ast.*.nodes.deinit(ast.gpa);
-    ast.*.xtra_data.deinit(gpa);
-    gpa.free(ast.*.errors);
-    ast.*.root_decl_states.deinit(ast.*.gpa);
+    ast.deinitNodesAndRelatedData();
 
     var parser: Parse = .{
         .gpa = gpa,
@@ -701,6 +716,10 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
     defer parser.errors.deinit(gpa);
     defer parser.nodes.deinit(gpa);
     defer parser.scratch.deinit(gpa);
+    // Success moves these into the tree (plain copies, so a defer would
+    // double-free); on failure only the errdeirs run and they own them.
+    errdefer parser.extra_data.deinit(gpa);
+    errdefer parser.root_decl_states.deinit(gpa);
 
     // Empirically, Zig source code has a 2:1 ratio of tokens to AST nodes.
     // Make sure at least 1 so we can use appendAssumeCapacity on the root node below.
@@ -4826,6 +4845,43 @@ test "update: fuzz random edits match fresh parse" {
         }
         try editAndUpdate(testing.allocator, &ast, lo, hi, snip[0..snip_len]);
         try fuzzCompare(testing.allocator, &ast);
+    }
+}
+
+test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
+    // Probe how many allocations tree creation consumes, so the sweep starts
+    // past it: creation always succeeds and every induced failure lands in
+    // an update. FailingAllocator latches at fail_index (that allocation and
+    // all later ones fail), so each i exercises one distinct failure point.
+    var probe = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    var probe_ast = try makeTestAst(probe.allocator(), .extended);
+    const n_create = probe.allocations;
+    probe_ast.destroy();
+
+    var i: usize = n_create;
+    while (i < n_create + 192) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        var ast = try makeTestAst(fa.allocator(), .extended);
+
+        // Edit 1: drop the `;` after `42`. The reparse yields parse errors,
+        // so the tree ends up owning a NON-empty errors slice — a double
+        // free of an empty slice would be invisible to the allocator.
+        const s1 = std.mem.indexOf(u8, ast.source, "42").? + "42".len;
+        editAndUpdate(fa.allocator(), &ast, s1, s1 + 1, "") catch {
+            ast.destroy(); // edit 1 OOMed: the tree must still be destroyable
+            continue;
+        };
+
+        // Edit 2: drop the first decl's `;`. reuseRootDecls declines (the
+        // edit touches the first declaration), so recreateNodes tears the
+        // node side down and reparses. An OOM anywhere in that reparse must
+        // leave the tree destroyable (the teardown funnel resets every
+        // field to empty; parser errdeirs free its lists) — the sweep
+        // lands on several such allocations.
+        const s2 = std.mem.indexOf(u8, ast.source, "@import(\"std\")").? + "@import(\"std\")".len;
+        editAndUpdate(fa.allocator(), &ast, s2, s2 + 1, "") catch {};
+
+        ast.destroy(); // safe after a failed update is part of the contract
     }
 }
 
