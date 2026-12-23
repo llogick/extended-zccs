@@ -6,7 +6,6 @@ gpa: Allocator,
 mode: Ast.Mode,
 source: []const u8,
 tokens: Ast.TokenList.Slice,
-// txdata: Ast.TokenXdataList.Slice,
 tok_i: TokenIndex,
 errors: std.ArrayList(AstError),
 nodes: Ast.NodeList,
@@ -21,15 +20,13 @@ recover: bool = true,
 field_state: FieldState = .none,
 last_field: TokenIndex = undefined,
 
-pub const InternalState = struct { // TODO store FieldState
+pub const InternalState = struct {
     nodes_len: u32,
     xdata_len: u32,
     token_idx: u32,
     errors_len: u32,
     field_state: FieldState,
     last_field: TokenIndex,
-
-    pub const zero: @This() = .{ .nodes_len = 0, .xdata_len = 0, .token_ind = 0 };
 
     /// Initializes and returns an InternalState based on the current parser values
     /// or 'undefined' if p.mode != .extended

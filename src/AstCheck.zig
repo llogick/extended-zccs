@@ -142,6 +142,11 @@ fn appendRefsAssumeCapacity(astgen: *AstGen, refs: []const Zir.Inst.Ref) void {
     astgen.extra.appendSliceAssumeCapacity(@ptrCast(refs));
 }
 
+/// Generates ZIR from `tree`, cancelling early if `change_pending` is set.
+/// The result's `.instructions` is never populated — both return paths hand
+/// back a dummy single entry (a placeholder that satisfies Zir.zig's asserts
+/// on empty instruction lists); treat it as empty and rely on `.extra` and
+/// `.string_bytes` only.
 pub fn generate(gpa: Allocator, tree: Ast, change_pending: *std.atomic.Value(bool)) Allocator.Error!Zir {
     assert(tree.mode == .zig);
 
@@ -178,7 +183,6 @@ pub fn generate(gpa: Allocator, tree: Ast, change_pending: *std.atomic.Value(boo
     astgen.extra.items.len += reserved_count;
 
     if (change_pending.load(.acquire) == true) {
-        // std.log.err("!AstCheck : early exit", .{});
         const err_index = @backingInt(Zir.ExtraIndex.compile_errors);
         astgen.extra.items[err_index] = 0;
         const imports_index = @backingInt(Zir.ExtraIndex.imports);
@@ -186,7 +190,7 @@ pub fn generate(gpa: Allocator, tree: Ast, change_pending: *std.atomic.Value(boo
         return .{
             .instructions = .{
                 .ptrs = undefined,
-                .len = 1, // XXX (this is too much even for me ...) needed in order to avoid a couple of asserts in Zir.zig
+                .len = 1, // dummy entry; see `generate`'s doc comment on `.instructions`
                 .capacity = 0,
                 .pointer_stability = .{},
             },
@@ -273,10 +277,10 @@ pub fn generate(gpa: Allocator, tree: Ast, change_pending: *std.atomic.Value(boo
     return .{
         .instructions = .{
             .ptrs = undefined,
-            .len = 1, // XXX (this is too much even for me ...) needed in order to avoid a couple of asserts in Zir.zig
+            .len = 1, // dummy entry; see `generate`'s doc comment on `.instructions`
             .capacity = 0,
             .pointer_stability = .{},
-        }, //if (fatal) .empty else astgen.instructions.toOwnedSlice(),
+        },
         .string_bytes = try astgen.string_bytes.toOwnedSlice(gpa),
         .extra = try astgen.extra.toOwnedSlice(gpa),
     };

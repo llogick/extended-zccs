@@ -31,8 +31,6 @@ extra_data: []u32,
 kind: Kind = .zig,
 mode: Mode = .standard,
 states: Parse.InternalStates,
-/// Only set to true whenever markMatchingBraces ran on a no/0 errors ast
-initial_brace_matching_done: bool = false,
 
 errors: []const Error,
 
@@ -41,12 +39,6 @@ pub const ByteOffset = u32;
 pub const TokenInfo = struct {
     tag: Token.Tag,
     start: ByteOffset,
-    // blank chars
-    // blanks: u16,
-    // Is first on a given line
-    // is_first: bool,
-    // Only used for {l|r}_brace, set to it's matching {l|r}_brace index whithin TokenList; 0 == no match
-    // matching_brace_idx: u32 = 0,
 };
 
 pub const TokenList = std.MultiArrayList(TokenInfo);
@@ -234,8 +226,6 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
         try tokens.append(gpa, .{
             .tag = token.tag,
             .start = @intCast(token.loc.start),
-            // .blanks = token.indent,
-            // .is_first = token.is_first,
         });
         if (token.tag == .eof) break;
     }
@@ -284,11 +274,6 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
         .errors = errors,
         .states = parser.states,
     };
-
-    // if (mode != .standard and errors.len == 0) {
-    //     try ast.markMatchingBraces(gpa, 0, @intCast(tokens.len));
-    //     ast.initial_brace_matching_done = true;
-    // }
 
     return ast;
 }
@@ -360,14 +345,12 @@ fn replaceMalRange(
     } else if (len < src_mal.len) {
         const xtra_len = src_mal.len - len;
         const prev_len = dst_slices.len;
-        // std.log.debug("mal xtra_len: {}, prev_len: {}", .{ xtra_len, prev_len });
         dst_slices.len += xtra_len;
         inline for (0..fields_count) |field_index| {
             const dst_field_slice = dst_slices.items(@fromBackingInt(@intCast(field_index)));
             const src_field_slice = src_slices.items(@fromBackingInt(@intCast(field_index)));
             @memmove(dst_field_slice[start + len + xtra_len ..], dst_field_slice[start + len .. prev_len]);
             @memcpy(dst_field_slice[start..][0..src_mal.len], src_field_slice);
-            // if (field_index == 0) std.log.debug("new range: {any}", .{dst_field_slice[start..][0..src_mal.len]});
         }
     } else {
         const shrink_len = len - src_mal.len;
@@ -440,6 +423,8 @@ fn updateTokens(
     bytes_idx_lo: u32,
     bytes_idx_hi: u32,
 ) !?AffectedIndices {
+    // Below this size a full rebuild is cheaper than incremental surgery;
+    // on null the caller re-creates everything from the new source bytes.
     if (ast.bytes.items.len < 20 or ast.tokens.len < 20) return null;
 
     var result: AffectedIndices = .{
@@ -448,10 +433,7 @@ fn updateTokens(
         .tok_idx_lo = undefined,
         .tok_idx_hi = undefined,
     };
-    // std.log.debug("bytes_idx lo: {}, hi: {}", .{ bytes_idx_lo, bytes_idx_hi });
-
     const bytes_delta: Delta() = .init(@intCast(ast.bytes.items.len), prev_bytes_len);
-    // std.log.debug("bytes delta: {}", .{bytes_delta});
 
     // Always retokenize whole line(s), because .comment(s)
 
@@ -468,8 +450,6 @@ fn updateTokens(
     if (result.tok_idx_lo != 0 and result.tok_idx_lo < ast.tokens.len - 1) result.tok_idx_lo += 1; // first lower range affected token (to replace)
 
     const start_source_index = if (result.tok_idx_lo == 0) 0 else result.byt_idx_lo;
-
-    // std.log.debug("tiltag: {}", .{ast.tokenTag(result.tok_idx_lo)});
 
     // byt_idx_hi is the upper boundary of the bytes that were replaced;
     // depending on the replacement bytes range, larger/smaller/eq,
@@ -492,19 +472,9 @@ fn updateTokens(
     // Find the next token that is on a _new line_, it will be the upper boundary of tokens to replace
     while (ast.tokens.items(.start)[result.tok_idx_hi] < result.byt_idx_hi and result.tok_idx_hi < ast.tokens.len - 1) result.tok_idx_hi += 1;
 
-    // std.log.debug("tihtag: {}", .{ast.tokenTag(result.tok_idx_hi)});
-    // std.log.debug("result: {}", .{result});
-
     var new_tokens: TokenList = .empty;
     try new_tokens.ensureTotalCapacity(ast.gpa, ast.tokens.len); // an overkill in 90%+ of the cases, but better than realloc'ing
     defer new_tokens.deinit(ast.gpa);
-
-    // std.log.debug("ssr: {} esr: {}\n{s}\n{any}", .{
-    //     start_source_index,
-    //     upper_tokenize_byt_idx,
-    //     ast.bytes.items[start_source_index..upper_tokenize_byt_idx],
-    //     ast.tokens.items(.tag)[result.tok_idx_lo..result.tok_idx_hi],
-    // });
 
     var tokenizer: Tokenizer = .{
         .buffer = ast.source,
@@ -513,24 +483,18 @@ fn updateTokens(
 
     while (true) {
         const token = tokenizer.next();
-        // std.log.debug("newtok: {}", .{token});
         if (token.tag == .eof or (token.loc.start > upper_tokenize_byt_idx)) {
-            // std.log.debug("break@: {}", .{token});
             break;
         }
-        // std.log.debug("adding: {}", .{token});
         try new_tokens.append(ast.gpa, .{
             .tag = token.tag,
             .start = @as(u32, @intCast(token.loc.start)),
-            // .blanks = token.indent,
-            // .is_first = token.is_first,
         });
     }
 
     var tokens = ast.tokens.toMultiArrayList();
     const prev_tokens_len: u32 = @intCast(tokens.len);
     const tokens_range_len = result.tok_idx_hi - result.tok_idx_lo;
-    // std.log.debug("ctok_len: {}, tk_range_len: {}, new_tokens_len: {}", .{ prev_tokens_len, tokens_range_len, new_tokens.len });
 
     try replaceMalRange(
         ast.gpa,
@@ -542,7 +506,6 @@ fn updateTokens(
     );
 
     const tokens_delta: Delta() = .init(@intCast(tokens.len), prev_tokens_len);
-    // std.log.debug("tok_delta: {}", .{tokens_delta});
 
     // We've modified tokens => tok_idx_hi might've flown off to a new place
     result.tok_idx_hi = tokens_delta.applyTo(result.tok_idx_hi);
@@ -556,17 +519,6 @@ fn updateTokens(
         },
         .nop => {},
     }
-
-    // fix up corresponding mbis for the unmodified tokens
-    // NTS: Check if valid first?
-    // if (tokens_delta.op != .nop) for (tokens.items(.matching_brace_idx)) |*mbi| {
-    //     const cti = mbi.*;
-    //     if (cti != 0 and cti > result.tok_idx_hi) {
-    //         if (tokens_delta.op == .add) mbi.* += tokens_delta.value else mbi.* -= tokens_delta.value;
-    //     }
-    // };
-
-    // TODO find prev known mbr_idx starting with result.tok_idx_lo, and then markMatchingBraces on the subrange
 
     ast.*.tokens = tokens.toOwnedSlice();
 
@@ -582,7 +534,6 @@ pub fn update(
     ast.source = ast.bytes.items[0 .. ast.bytes.items.len - 1 :0];
     if (try ast.updateTokens(prev_bytes_len, bytes_idx_lo, bytes_idx_hi)) |affected_indices| {
         if (ast.kind == .zig) reuse: {
-            // if (!ast.initial_brace_matching_done) try reuseRootDecls else try doComplexReparse();
             if (!(try ast.reuseRootDecls(affected_indices))) break :reuse;
             return;
         }
@@ -599,14 +550,17 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
         const aft = state.range.aft;
         if (indices.tok_idx_lo > aft.token_idx and aft.errors_len == 0) continue;
         if (root_decl_idx == 0) return false;
-        // std.log.debug("affected root_decl_idx: {} state:\n{}", .{ root_decl_idx, state });
         break root_decl_idx - 1;
     } else return false;
 
     const gpa = ast.gpa;
 
     const state = ast.states.items[root_decl_idx];
-    if (!(state.range.pre.token_idx < ast.tokens.len)) return false; // XXX is this really a possibility?
+    // `pre.token_idx` was captured against the pre-update token list. The
+    // selection above should keep it below the post-update length; this is
+    // the backstop — on violation, fall back to a full node recreate rather
+    // than parsing from a stale index.
+    if (!(state.range.pre.token_idx < ast.tokens.len)) return false;
 
     var scratch: std.ArrayList(Node.Index) = try .initCapacity(gpa, ast.states.items.len);
     ast.states.items.len = root_decl_idx;
@@ -694,42 +648,12 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
     ast.*.extra_data = parser.extra_data.items[0..];
     ast.*.errors = errors;
     ast.*.states = parser.states;
-
-    // if (ast.mode != .standard and errors.len == 0) {
-    //     try ast.markMatchingBraces(gpa, 0, @intCast(ast.tokens.len));
-    //     ast.initial_brace_matching_done = true;
-    // }
 }
 
-pub fn markMatchingBraces(
-    self: *Ast,
-    gpa: Allocator,
-    range_idx_lo: u32,
-    range_idx_hi: u32,
-) Allocator.Error!void {
-    var l_braces_i: std.ArrayList(u32) = try .initCapacity(gpa, 256);
-    defer l_braces_i.deinit(gpa);
-
-    const ttags = self.tokens.items(.tag);
-    const mbidx = self.tokens.items(.matching_brace_idx);
-
-    for (ttags[range_idx_lo..range_idx_hi], range_idx_lo..) |tag, idx| {
-        switch (tag) {
-            .l_brace => try l_braces_i.append(gpa, @intCast(idx)),
-            .r_brace => {
-                const last_l_brace = l_braces_i.items[l_braces_i.items.len - 1];
-                mbidx[last_l_brace] = @intCast(idx);
-                mbidx[idx] = @intCast(last_l_brace);
-                l_braces_i.items.len -= 1;
-            },
-            else => {},
-        }
-    }
-    // std.log.debug("mbidxs:\n{any}", .{mbidx});
-}
-
-/// `gpa` is used for allocating the resulting formatted source code.
-/// Caller owns the returned slice of bytes, allocated with `gpa`.
+// renderAlloc/render/Render are live upstream; disabled here because
+// `Ast/Render.zig` is not vendored into this repo.
+// `gpa` is used for allocating the resulting formatted source code.
+// Caller owns the returned slice of bytes, allocated with `gpa`.
 // pub fn renderAlloc(tree: Ast, gpa: Allocator) error{OutOfMemory}![]u8 {
 //     var aw: std.io.Writer.Allocating = .init(gpa);
 //     defer aw.deinit();
@@ -840,7 +764,7 @@ fn loadOptionalNodesIntoBuffer(comptime size: usize, buffer: *[size]Node.Index, 
 }
 
 pub fn rootDecls(tree: Ast) []const Node.Index {
-    switch (tree.mode) {
+    switch (tree.kind) {
         .zig => return tree.extraDataSlice(tree.nodeData(.root).extra_range, Node.Index),
         // Ensure that the returned slice points into the existing memory of the Ast
         .zon => return (&tree.nodes.items(.data)[@backingInt(Node.Index.root)].node)[0..1],
@@ -4552,6 +4476,169 @@ pub fn tokensToSpan(tree: *const Ast, start: Ast.TokenIndex, end: Ast.TokenIndex
     const start_off = tree.tokenStart(start_tok);
     const end_off = tree.tokenStart(end_tok) + @as(u32, @intCast(tree.tokenSlice(end_tok).len));
     return Span{ .start = start_off, .end = end_off, .main = tree.tokenStart(main) };
+}
+
+// --- Round-trip tests for incremental `update()` ---
+//
+// Each test applies one edit through the same protocol zigscient drives
+// (mutate `bytes` keeping the NUL sentinel, record prev length, pass the
+// replaced range in OLD-source coordinates), then asserts the incremental
+// result matches a fresh full parse of the edited source.
+
+const test_source =
+    \\const std = @import("std");
+    \\
+    \\const Point = struct {
+    \\    x: i32,
+    \\    y: i32,
+    \\};
+    \\
+    \\pub fn add(a: i32, b: i32) i32 {
+    \\    return a + b;
+    \\}
+    \\
+    \\const value: u8 = 42;
+    \\// trailing note
+;
+
+fn bytesWithNul(gpa: Allocator, source: []const u8) !std.ArrayList(u8) {
+    var bytes: std.ArrayList(u8) = try .initCapacity(gpa, source.len + 1);
+    bytes.appendSliceAssumeCapacity(source);
+    bytes.appendAssumeCapacity(0);
+    return bytes;
+}
+
+fn expectMatchesFreshParse(gpa: Allocator, ast: *Ast) !void {
+    var fresh = try createFromBytesArray(gpa, try bytesWithNul(gpa, ast.source), ast.kind, .extended);
+    defer fresh.destroy();
+
+    try testing.expectEqual(@as(usize, 0), fresh.errors.len);
+    try testing.expectEqual(@as(usize, 0), ast.errors.len);
+    try testing.expectEqual(fresh.tokens.len, ast.tokens.len);
+    try testing.expectEqualSlices(Token.Tag, fresh.tokens.items(.tag), ast.tokens.items(.tag));
+    try testing.expectEqualSlices(ByteOffset, fresh.tokens.items(.start), ast.tokens.items(.start));
+    try testing.expectEqual(fresh.nodes.len, ast.nodes.len);
+    try testing.expectEqualSlices(Node.Tag, fresh.nodes.items(.tag), ast.nodes.items(.tag));
+    try testing.expectEqualSlices(TokenIndex, fresh.nodes.items(.main_token), ast.nodes.items(.main_token));
+    try testing.expectEqualSlices(u32, fresh.extra_data, ast.extra_data);
+    try testing.expectEqualSlices(Node.Index, fresh.rootDecls(), ast.rootDecls());
+}
+
+fn editAndUpdate(gpa: Allocator, ast: *Ast, start: usize, end: usize, new_text: []const u8) !void {
+    const prev_bytes_len = ast.bytes.items.len;
+    try ast.bytes.replaceRange(gpa, start, end - start, new_text);
+    try ast.update(@intCast(prev_bytes_len), @intCast(start), @intCast(end));
+}
+
+fn makeTestAst(gpa: Allocator, mode: Mode) !Ast {
+    return createFromBytesArray(gpa, try bytesWithNul(gpa, test_source), .zig, mode);
+}
+
+test "update: insert decl at start" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    try editAndUpdate(testing.allocator, &ast, 0, 0, "const zero: u8 = 0;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: insert decl mid-file" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "pub fn add").?;
+    try editAndUpdate(testing.allocator, &ast, at, at, "const extra: u8 = 1;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: insert field into struct decl" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "    y: i32,\n").? + "    y: i32,\n".len;
+    try editAndUpdate(testing.allocator, &ast, at, at, "    z: i32,\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: insert at end" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    try editAndUpdate(testing.allocator, &ast, test_source.len, test_source.len, "const tail: u8 = 9;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: delete whole decl mid-file" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const lo = std.mem.indexOf(u8, test_source, "pub fn add").?;
+    const hi = std.mem.indexOf(u8, test_source, "const value").?;
+    try editAndUpdate(testing.allocator, &ast, lo, hi, "");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: delete char floating newline back to edit point" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // deleting the comment's last char leaves the line's `\n` sitting at the
+    // edit point, exercising updateTokens' step-back over a floated newline.
+    // Note: with this parser's grammar (`;` mandatory at line ends) no valid
+    // end-of-line delete is tag/start-visible, so the step-back is only
+    // observable under an upstream `;`-optional grammar; comment edits keep
+    // the program valid while still driving the branch.
+    const comment = "// trailing note";
+    const at = std.mem.indexOf(u8, test_source, comment).? + comment.len - 1;
+    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: delete newline joining decls" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "};\n").? + "};".len;
+    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: same-length replace" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "pub fn add").? + "pub fn ".len;
+    try editAndUpdate(testing.allocator, &ast, at, at + "add".len, "sub");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: length-changing replace" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "a: i32").? + "a: ".len;
+    try editAndUpdate(testing.allocator, &ast, at, at + "i32".len, "isize");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: below threshold falls back to full recreate" {
+    const tiny = "const a = 1;";
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, tiny), .zig, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, tiny, "1").?;
+    try editAndUpdate(testing.allocator, &ast, at, at + 1, "2");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: standard mode rebuilds nodes" {
+    var ast = try makeTestAst(testing.allocator, .standard);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "pub fn add").?;
+    try editAndUpdate(testing.allocator, &ast, at, at, "const extra: u8 = 1;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: zon recreates nodes" {
+    const zon_source = "f(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20)\n";
+
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, zon_source), .zon, .extended);
+    defer ast.destroy();
+    try testing.expectEqual(@as(usize, 0), ast.errors.len);
+
+    const at = std.mem.indexOf(u8, ast.source, "7,") orelse return error.TestUnexpectedResult;
+    try editAndUpdate(testing.allocator, &ast, at, at + 1, "77");
+    try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
 test {
