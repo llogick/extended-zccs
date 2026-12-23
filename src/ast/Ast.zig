@@ -4730,6 +4730,44 @@ test "update: zon recreates nodes" {
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
+test "update: chained edits match fresh parse at every step" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // 1. insert before `pub fn add`: reuse path for the decls above it.
+    const at_add = std.mem.indexOf(u8, ast.source, "pub fn add").?;
+    try editAndUpdate(testing.allocator, &ast, at_add, at_add, "const extra: u8 = 1;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 2. length-changing rename inside the inserted decl: the checkpoints of
+    //    the earlier decls must have survived step 1's token splice.
+    const at_extra = std.mem.indexOf(u8, ast.source, "const extra").?;
+    try editAndUpdate(testing.allocator, &ast, at_extra + "const ".len, at_extra + "const extra".len, "renamed_identifier");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 3. delete the whole Point struct block (multi-line, before other
+    //    decls): reuse selection must shift with the changed decl list.
+    const pt_lo = std.mem.indexOf(u8, ast.source, "const Point").?;
+    const pt_end = std.mem.indexOf(u8, ast.source[pt_lo..], "};\n").? + pt_lo + "};\n".len;
+    try editAndUpdate(testing.allocator, &ast, pt_lo, pt_end, "");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 4. append a multi-line decl at the tail. The fixture's last line is a
+    //    comment with no trailing newline, so the insert leads with one.
+    try editAndUpdate(testing.allocator, &ast, ast.source.len, ast.source.len, "\npub fn sub(a: i32, b: i32) i32 {\n    return a - b;\n}\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 5. shrink replace inside `const value: u8 = 42;`.
+    const at_42 = std.mem.indexOf(u8, ast.source, "42").?;
+    try editAndUpdate(testing.allocator, &ast, at_42, at_42 + 2, "7");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 6. insert at byte 0: the edit touches the first decl, so
+    //    reuseRootDecls declines and the nodes are recreated wholesale.
+    try editAndUpdate(testing.allocator, &ast, 0, 0, "const first: u8 = 0;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
 test {
     _ = Parse;
     // _ = Render;
