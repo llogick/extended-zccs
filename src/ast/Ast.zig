@@ -4624,6 +4624,18 @@ fn bytesWithNul(gpa: Allocator, source: []const u8) !std.ArrayList(u8) {
     return bytes;
 }
 
+/// Same as bytesWithNul, but every `\n` becomes `\r\n` (the `\r` is
+/// inserted before each newline; the NUL sentinel is unaffected).
+fn bytesWithNulCrlf(gpa: Allocator, source: []const u8) !std.ArrayList(u8) {
+    var bytes: std.ArrayList(u8) = try .initCapacity(gpa, source.len * 2 + 1);
+    for (source) |c| {
+        if (c == '\n') bytes.appendAssumeCapacity('\r');
+        bytes.appendAssumeCapacity(c);
+    }
+    bytes.appendAssumeCapacity(0);
+    return bytes;
+}
+
 fn expectMatchesFreshParse(gpa: Allocator, ast: *Ast) !void {
     var fresh = try createFromBytesArray(gpa, try bytesWithNul(gpa, ast.source), ast.kind, ast.mode);
     defer fresh.destroy();
@@ -4979,6 +4991,37 @@ test "update: doc-comment tag flips match fresh parse" {
     // Flip on the field-level doc comment inside the first decl.
     const fdoc = std.mem.indexOf(u8, ast.source, "Doc for a field.").? - "/// ".len;
     try editAndUpdate(testing.allocator, &ast, fdoc, fdoc + 3, "//");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: CRLF edits match fresh parse" {
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNulCrlf(testing.allocator, shape_source), .zig, .extended);
+    defer ast.destroy();
+
+    // 1. Drop the `\r` from the first line's `\r\n`: the floating-newline
+    //    step-back now sees a bare `\n` at byte_lo and must walk back over
+    //    the collapsed line end (there is no preceding line, so it lands on
+    //    byte 0 and retokenizes the whole first line).
+    const at = std.mem.indexOfScalar(u8, ast.source, '\r').?;
+    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 2. Convert that line back to CRLF: insert a `\r` before the bare `\n`.
+    const at2 = std.mem.indexOfScalarPos(u8, ast.source, at, '\n').?;
+    try editAndUpdate(testing.allocator, &ast, at2, at2, "\r");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 3. Insert a bare `\n` after a `\r\n` — an empty LF-terminated line
+    //    between `};` and the next doc comment.
+    const at3 = std.mem.indexOf(u8, ast.source, "};\r\n").? + "};\r\n".len;
+    try editAndUpdate(testing.allocator, &ast, at3, at3, "\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 4. Inside the multi-line string: replace a continuation line's
+    //    `\r\n` with a bare `\n` (the tokenizer accepts either terminator
+    //    there); the retok window starts at the `\\` line start.
+    const at4 = std.mem.indexOf(u8, ast.source, "first line\r\n").? + "first line".len;
+    try editAndUpdate(testing.allocator, &ast, at4, at4 + 2, "\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
