@@ -685,6 +685,10 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
     // before the toOwnedSlice above would dangle ast.*.errors on OOM.
     gpa.free(ast.*.errors);
 
+    // The assignments below need no free-after-secure ordering: unlike the
+    // errors, parser.nodes and parser.extra_data wrap buffers the tree
+    // already owned (initialized from ast above), so re-binding them frees
+    // no old allocation and dangles nothing on OOM.
     ast.*.nodes = parser.nodes.toOwnedSlice();
     ast.*.xtra_data = parser.extra_data;
     ast.*.extra_data = parser.extra_data.items[0..];
