@@ -11,6 +11,8 @@ errors: std.ArrayList(AstError),
 nodes: Ast.NodeList,
 extra_data: std.ArrayList(u32),
 scratch: std.ArrayList(Node.Index),
+/// Per-root-decl checkpoints, recorded only in .extended mode and handed
+/// off to the finished Ast for update() to reuse.
 root_decl_states: InternalStates,
 recover: bool = true,
 
@@ -20,6 +22,9 @@ recover: bool = true,
 field_state: FieldState = .none,
 last_field: TokenIndex = undefined,
 
+/// Parser position bracketing a root declaration: how much of nodes, extra
+/// data, and errors existed, the token index, and the field-tracking state
+/// a partial reparse must resume with.
 pub const InternalState = struct {
     nodes_len: u32,
     xtra_data_len: u32,
@@ -41,8 +46,9 @@ pub const InternalState = struct {
         } else undefined;
     }
 
-    /// Initializes and returns an InternalState based on the current parser values
-    /// or 'undefined' if p.mode != .extended
+    /// Like .current, but token_idx rewinds to the token before the given
+    /// doc-comment token (or 0), capturing the doc comments as part of the
+    /// declaration being recorded. 'undefined' if p.mode != .extended.
     pub fn currentBacktrackDocCommentsTokens(p: *Parse, maybe_doc_comment_token_index: ?TokenIndex) InternalState {
         return if (p.mode == .extended) .{
             .nodes_len = @intCast(p.nodes.len),
@@ -55,17 +61,23 @@ pub const InternalState = struct {
     }
 };
 
+/// Parser state bracketing one root declaration: `pre` is where a partial
+/// reparse of the decl resumes; `aft` is what reuseRootDecls compares
+/// against the edit point to decide whether the decl ended before it.
 pub const InternalStateRange = struct {
     pre: InternalState,
     // it's double the data, but less work figuring out a possibly unaffected prev StateRange (make it work, optimize later)
     aft: InternalState,
 };
 
+/// One recorded root declaration: its node index and the state range
+/// bracketing it.
 pub const RangeAndNode = struct {
     node_idx: Node.Index,
     range: InternalStateRange,
 };
 
+/// All recorded root declarations, in source order; one entry per decl.
 pub const InternalStates = std.ArrayList(RangeAndNode);
 
 fn tokenTag(p: *const Parse, token_index: TokenIndex) Token.Tag {
@@ -316,6 +328,7 @@ const FieldState = union(enum) {
     err,
 };
 
+/// Records a finished root declaration; no-op outside .extended mode.
 fn storeState(p: *Parse, node_idx: Node.Index, pre: InternalState, aft: InternalState) Allocator.Error!void {
     if (p.mode != .extended) return;
     try p.root_decl_states.append(p.gpa, .{ .node_idx = node_idx, .range = .{ .pre = pre, .aft = aft } });

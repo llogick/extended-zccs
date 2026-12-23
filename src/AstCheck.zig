@@ -71,6 +71,11 @@ ref_table: std.AutoHashMapUnmanaged(Zir.Inst.Index, Zir.Inst.Index) = .empty,
 /// hash of the enclosing declaration/etc.
 src_hasher: std.zig.SrcHasher,
 
+/// Caller-owned flag, set when a newer edit supersedes an in-flight
+/// generate(); checked at generate()'s entry (returns a stub result) and
+/// per container member in structDeclInner (aborts with
+/// error.AnalysisFail). A result returned after cancellation has
+/// `.instructions` undefined — see generate()'s doc comment.
 change_pending: *std.atomic.Value(bool),
 
 const InnerError = error{ OutOfMemory, AnalysisFail };
@@ -4987,7 +4992,6 @@ fn structDeclInner(
     var next_field_idx: u32 = 0;
     for (container_decl.ast.members) |member_node| {
         if (astgen.change_pending.load(.acquire) == true) {
-            // std.log.err("!AstCheck : loop exit", .{});
             return error.AnalysisFail;
         }
 
