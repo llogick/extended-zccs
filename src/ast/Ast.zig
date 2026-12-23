@@ -4649,7 +4649,10 @@ test "update: insert field into struct decl" {
 test "update: insert at end" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
-    try editAndUpdate(testing.allocator, &ast, test_source.len, test_source.len, "const tail: u8 = 9;\n");
+    // The fixture's last line is a comment with no trailing `\n`, so the
+    // insert leads with one to terminate the comment and land a real decl
+    // at eof.
+    try editAndUpdate(testing.allocator, &ast, test_source.len, test_source.len, "\nconst tail: u8 = 9;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4665,14 +4668,13 @@ test "update: delete whole decl mid-file" {
 test "update: delete char floating newline back to edit point" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
-    // deleting the comment's last char leaves the line's `\n` sitting at the
-    // edit point, exercising updateTokens' step-back over a floated newline.
-    // Note: with this parser's grammar (`;` mandatory at line ends) no valid
-    // end-of-line delete is tag/start-visible, so the step-back is only
-    // observable under an upstream `;`-optional grammar; comment edits keep
-    // the program valid while still driving the branch.
-    const comment = "// trailing note";
-    const at = std.mem.indexOf(u8, test_source, comment).? + comment.len - 1;
+    // Deleting a line's last char floats that line's `\n` back to the edit
+    // point (byte_lo), exercising updateTokens' step-back over a floated
+    // newline. The fixture's final line is a comment with no trailing `\n`,
+    // so we delete the LAST struct field's trailing `,`: the closing `}`
+    // terminates the field list, so no separator is required after it and
+    // the program stays valid.
+    const at = std.mem.indexOf(u8, test_source, "    y: i32,\n").? + "    y: i32".len;
     try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
