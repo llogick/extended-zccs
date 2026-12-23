@@ -5025,6 +5025,33 @@ test "update: CRLF edits match fresh parse" {
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
+test "update: fuzz random edits match fresh parse (crlf fixture)" {
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNulCrlf(testing.allocator, shape_source), .zig, .extended);
+    defer ast.destroy();
+
+    // Fixed seed: deterministic regression guard. The CRLF-converted
+    // shape fixture makes random edits straddle `\r\n` boundaries and hit
+    // doc comments, string literals, and multi-line string lines — shapes
+    // the base fixture's fuzz never produces.
+    var prng = std.Random.DefaultPrng.init(0x5eedc0de1be5);
+    const rand = prng.random();
+
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        const len = ast.source.len;
+        if (len == 0 or len > 4096) break; // keep the random walk bounded
+        const lo = rand.uintLessThan(usize, len);
+        const hi = @min(lo + rand.uintLessThan(usize, 16), len);
+        const snip_len = rand.uintLessThan(usize, 17);
+        var snip: [17]u8 = undefined;
+        for (0..snip_len) |j| {
+            snip[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
+        }
+        try editAndUpdate(testing.allocator, &ast, lo, hi, snip[0..snip_len]);
+        try fuzzCompare(testing.allocator, &ast);
+    }
+}
+
 test {
     _ = Parse;
     // _ = Render;
