@@ -466,6 +466,9 @@ fn updateTokens(
     // on null the caller re-creates everything from the new source bytes.
     if (ast.bytes.items.len < 20 or ast.tokens.len < 20) return null;
 
+    // The caller mutates `bytes` in place and must keep the trailing NUL.
+    assert(ast.bytes.items[ast.bytes.items.len - 1] == 0);
+
     var result: AffectedIndices = .{
         .byte_lo = byte_lo,
         .byte_hi = byte_hi,
@@ -504,12 +507,26 @@ fn updateTokens(
     // Find the next '\n'
     while (upper_byte_idx < max_byte_idx and ast.bytes.items[upper_byte_idx] != '\n') upper_byte_idx += 1; // upper boundary of retok range
 
-    // result.byte_hi adjusted to the end of the line to retokenize
+    // Mixed coordinates: `upper_byte_idx` is NEW-source coords, `result.byte_hi`
+    // still indexes OLD tokens; adding the delta re-expresses the upper bound in
+    // NEW coords. The retok loop below breaks at `.eof` without appending it
+    // (eof is retained/shifted separately), so the overlap window [adjusted
+    // byte_hi, upper] — only ever holding eof for inserts, empty for deletes —
+    // never duplicates or drops a boundary token.
     result.byte_hi += upper_byte_idx - prev_upper_byte_idx;
     // Grab the token
     result.token_hi = ast.sourceIndexToTokenIndex(result.byte_hi);
     // Find the next token that is on a _new line_, it will be the upper boundary of tokens to replace
     while (ast.tokens.items(.start)[result.token_hi] < result.byte_hi and result.token_hi < ast.tokens.len - 1) result.token_hi += 1;
+
+    // The boundary arithmetic above yields an ordered retok byte range and an
+    // ordered token range; asserted so a regression trips in debug builds (the
+    // fuzz test exercises these). byte_hi is a comparison boundary, not a
+    // bytes index: for a delete it is `upper + |delta|` and may legitimately
+    // exceed the source length. Safe — its only consumers compare it
+    // (sourceIndexToTokenIndex clamps past-the-end to the eof token).
+    assert(result.byte_lo <= result.byte_hi);
+    assert(result.token_lo <= result.token_hi);
 
     var new_tokens: TokenList = .empty;
     try new_tokens.ensureTotalCapacity(ast.gpa, ast.tokens.len); // an overkill in 90%+ of the cases, but better than realloc'ing
