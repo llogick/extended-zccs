@@ -4613,6 +4613,22 @@ fn expectMatchesFreshParse(gpa: Allocator, ast: *Ast) !void {
     }
 }
 
+fn fuzzCompare(gpa: Allocator, ast: *Ast) !void {
+    var fresh = try createFromBytesArray(gpa, try bytesWithNul(gpa, ast.source), ast.kind, ast.mode);
+    defer fresh.destroy();
+    if (fresh.errors.len != 0) {
+        // Random edits usually yield invalid Zig. Tokenization is independent
+        // of parse errors, so the token list must still match a fresh parse.
+        try testing.expectEqual(fresh.tokens.len, ast.tokens.len);
+        try testing.expectEqualSlices(Token.Tag, fresh.tokens.items(.tag), ast.tokens.items(.tag));
+        try testing.expectEqualSlices(ByteOffset, fresh.tokens.items(.start), ast.tokens.items(.start));
+        return;
+    }
+    // Clean source: the full oracle (also asserts ast.errors.len == 0, so an
+    // engine that fails to parse clean source is caught here).
+    try expectMatchesFreshParse(gpa, ast);
+}
+
 fn editAndUpdate(gpa: Allocator, ast: *Ast, start: usize, end: usize, new_text: []const u8) !void {
     const prev_bytes_len = ast.bytes.items.len;
     try ast.bytes.replaceRange(gpa, start, end - start, new_text);
@@ -4768,6 +4784,32 @@ test "update: chained edits match fresh parse at every step" {
     //    reuseRootDecls declines and the nodes are recreated wholesale.
     try editAndUpdate(testing.allocator, &ast, 0, 0, "const first: u8 = 0;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: fuzz random edits match fresh parse" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // Fixed seed: deterministic regression guard. Random printable-byte range
+    // edits exercise the incremental splice/shift/step-back against a fresh
+    // full parse after every step (chained composition, not single edits).
+    var prng = std.Random.DefaultPrng.init(0x9e12345f7bad01);
+    const rand = prng.random();
+
+    var i: usize = 0;
+    while (i < 300) : (i += 1) {
+        const len = ast.source.len;
+        if (len == 0 or len > 4096) break; // keep the random walk bounded
+        const lo = rand.uintLessThan(usize, len);
+        const hi = @min(lo + rand.uintLessThan(usize, 16), len);
+        const snip_len = rand.uintLessThan(usize, 17);
+        var snip: [17]u8 = undefined;
+        for (0..snip_len) |j| {
+            snip[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
+        }
+        try editAndUpdate(testing.allocator, &ast, lo, hi, snip[0..snip_len]);
+        try fuzzCompare(testing.allocator, &ast);
+    }
 }
 
 test {
