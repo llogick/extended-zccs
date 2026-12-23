@@ -413,8 +413,11 @@ const AffectedIndices = struct {
 };
 
 /// Precomputed add/sub/nop shift for applying a known length change to
-/// indices: the op switch is taxing in debug builds, but every shift site
-/// becomes a single branch instead of a fresh length comparison.
+/// indices. Encodes the delta as (op, u32 magnitude) instead of a signed
+/// value: Zig has no clean way to apply a signed delta to a u32 index the way
+/// C does with ptrdiff_t, and the u32 magnitude keeps each shift a tight
+/// add/sub. Each site branches on the op once instead of re-comparing lengths
+/// (the switch is taxing per-element in debug builds).
 fn IndexShift() type {
     return struct {
         op: enum {
