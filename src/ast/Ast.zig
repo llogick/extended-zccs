@@ -4598,6 +4598,25 @@ const test_source =
     \\// trailing note
 ;
 
+// Shapes the base fixture never produces: doc comments (file-leading,
+// pre-decl, and field-level), a quoted string literal, and multi-line
+// `\\` string lines (each a separate multiline_string_literal_line
+// token). No trailing newline, like test_source.
+const shape_source =
+    \\/// Doc for the whole fixture.
+    \\const Shape = struct {
+    \\    name: []const u8 = "std lib",
+    \\    /// Doc for a field.
+    \\    size: u32 = 42,
+    \\};
+    \\/// Doc for multi.
+    \\const multi =
+    \\\\first line
+    \\\\second line
+    \\;
+    \\// trailing note
+;
+
 fn bytesWithNul(gpa: Allocator, source: []const u8) !std.ArrayList(u8) {
     var bytes: std.ArrayList(u8) = try .initCapacity(gpa, source.len + 1);
     bytes.appendSliceAssumeCapacity(source);
@@ -4677,6 +4696,10 @@ fn editAndUpdate(gpa: Allocator, ast: *Ast, start: usize, end: usize, new_text: 
 
 fn makeTestAst(gpa: Allocator, mode: Mode) !Ast {
     return createFromBytesArray(gpa, try bytesWithNul(gpa, test_source), .zig, mode);
+}
+
+fn makeShapeAst(gpa: Allocator, mode: Mode) !Ast {
+    return createFromBytesArray(gpa, try bytesWithNul(gpa, shape_source), .zig, mode);
 }
 
 test "update: insert decl at start" {
@@ -4887,6 +4910,39 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
 
         ast.destroy(); // safe after a failed update is part of the contract
     }
+}
+
+test "update: string-literal edits match fresh parse" {
+    var ast = try makeShapeAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // 1. Length-changing edit inside a string literal (the edit lands in
+    //    the first decl, so nodes are recreated; every later token start
+    //    must still shift by the byte delta).
+    const at = std.mem.indexOf(u8, ast.source, "\"std lib\"").?;
+    try editAndUpdate(testing.allocator, &ast, at, at + "\"std lib\"".len, "\"standard library\"");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 2. Replace with a string containing an escaped quote: same tag,
+    //    different length — the retok window must re-derive the string
+    //    token rather than splice a stale one.
+    const at2 = std.mem.indexOf(u8, ast.source, "\"standard library\"").?;
+    try editAndUpdate(testing.allocator, &ast, at2, at2 + "\"standard library\"".len, "\"a\\\"b\"");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 3. Length-changing edit inside a multi-line string continuation
+    //    line: the `\\` line is its own token, and the retok window
+    //    starts at the line start, so the tokenizer re-enters the
+    //    multiline state from there. The edit lands after the first
+    //    decl, so the earlier decl's checkpoint is reused.
+    const at3 = std.mem.indexOf(u8, ast.source, "first line").?;
+    try editAndUpdate(testing.allocator, &ast, at3, at3 + "first".len, "f");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+
+    // 4. Growing edit in the second continuation line.
+    const at4 = std.mem.indexOf(u8, ast.source, "second line").?;
+    try editAndUpdate(testing.allocator, &ast, at4, at4 + "second line".len, "second line, extended");
+    try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
 test {
