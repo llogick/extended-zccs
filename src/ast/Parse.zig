@@ -49,6 +49,11 @@ pub const InternalState = struct {
     /// Like .current, but token_idx rewinds to the token before the given
     /// doc-comment token (or 0), capturing the doc comments as part of the
     /// declaration being recorded. 'undefined' if p.mode != .extended.
+    ///
+    /// Dormant: no call sites — the storeState call sites capture .current(p)
+    /// before eatDocComments(), which already lands the token index on the
+    /// first doc comment. Kept for when doc comments are consumed before the
+    /// checkpoint and reuse needs exact boundaries around them.
     pub fn currentBacktrackDocCommentsTokens(p: *Parse, maybe_doc_comment_token_index: ?TokenIndex) InternalState {
         return if (p.mode == .extended) .{
             .nodes_len = @intCast(p.nodes.len),
