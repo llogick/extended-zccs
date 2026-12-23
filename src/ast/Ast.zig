@@ -776,8 +776,10 @@ pub fn tokenSlice(tree: Ast, token_index: TokenIndex) []const u8 {
         return lexeme;
     }
 
-    // For some tokens, re-tokenization is needed to find the end.
-    var tokenizer: std.zig.Tokenizer = .{
+    // For some tokens, re-tokenization is needed to find the end. Must be the
+    // vendored tokenizer: stored tags come from it, so only its re-tokenization
+    // can match (std's Tag is a distinct type and may diverge).
+    var tokenizer: tknzr.Tokenizer = .{
         .buffer = tree.source,
         .index = tree.tokenStart(token_index),
     };
@@ -4564,7 +4566,7 @@ fn bytesWithNul(gpa: Allocator, source: []const u8) !std.ArrayList(u8) {
 }
 
 fn expectMatchesFreshParse(gpa: Allocator, ast: *Ast) !void {
-    var fresh = try createFromBytesArray(gpa, try bytesWithNul(gpa, ast.source), ast.kind, .extended);
+    var fresh = try createFromBytesArray(gpa, try bytesWithNul(gpa, ast.source), ast.kind, ast.mode);
     defer fresh.destroy();
 
     try testing.expectEqual(@as(usize, 0), fresh.errors.len);
@@ -4575,8 +4577,40 @@ fn expectMatchesFreshParse(gpa: Allocator, ast: *Ast) !void {
     try testing.expectEqual(fresh.nodes.len, ast.nodes.len);
     try testing.expectEqualSlices(Node.Tag, fresh.nodes.items(.tag), ast.nodes.items(.tag));
     try testing.expectEqualSlices(TokenIndex, fresh.nodes.items(.main_token), ast.nodes.items(.main_token));
+    // Node.Data is an untagged union: no ==, no switch, no activeTag, and raw
+    // bytes are unsafe (padding is garbage where the parser writes .data
+    // undefined, e.g. the root node before patching). Spans are derived
+    // through .data via firstToken/lastToken, so comparing them exercises
+    // the data without guessing variants.
+    for (0..fresh.nodes.len) |i| {
+        const node: Node.Index = @fromBackingInt(@intCast(@as(u32, @intCast(i))));
+        try testing.expectEqual(fresh.nodeToSpan(node), ast.nodeToSpan(node));
+    }
     try testing.expectEqualSlices(u32, fresh.extra_data, ast.extra_data);
     try testing.expectEqualSlices(Node.Index, fresh.rootDecls(), ast.rootDecls());
+    // Checkpoints must match too: a stale root_decl_state only corrupts the
+    // NEXT update, so single-edit tests can't catch it by themselves.
+    try testing.expectEqual(fresh.root_decl_states.items.len, ast.root_decl_states.items.len);
+    for (fresh.root_decl_states.items, ast.root_decl_states.items, 0..) |f_state, a_state, i| {
+        if (f_state.node_idx != a_state.node_idx) {
+            std.debug.print("root_decl_states node_idx mismatch at {d}\n", .{i});
+            return error.TestUnexpectedResult;
+        }
+        inline for (.{ "pre", "aft" }) |which| {
+            const f_rs = @field(f_state.range, which);
+            const a_rs = @field(a_state.range, which);
+            try testing.expectEqual(f_rs.nodes_len, a_rs.nodes_len);
+            try testing.expectEqual(f_rs.xtra_data_len, a_rs.xtra_data_len);
+            try testing.expectEqual(f_rs.token_idx, a_rs.token_idx);
+            try testing.expectEqual(f_rs.errors_len, a_rs.errors_len);
+            try testing.expectEqual(f_rs.field_state, a_rs.field_state);
+            // last_field is `undefined` until the first root-level field is
+            // parsed; comparing it while field_state == .none is not safe.
+            if (f_rs.field_state != .none) {
+                try testing.expectEqual(f_rs.last_field, a_rs.last_field);
+            }
+        }
+    }
 }
 
 fn editAndUpdate(gpa: Allocator, ast: *Ast, start: usize, end: usize, new_text: []const u8) !void {
