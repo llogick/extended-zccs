@@ -11,7 +11,7 @@ errors: std.ArrayList(AstError),
 nodes: Ast.NodeList,
 extra_data: std.ArrayList(u32),
 scratch: std.ArrayList(Node.Index),
-states: InternalStates,
+root_decl_states: InternalStates,
 recover: bool = true,
 
 /// These are used only while parsing root decls, subcontainers use dedicated stack vars.
@@ -22,7 +22,7 @@ last_field: TokenIndex = undefined,
 
 pub const InternalState = struct {
     nodes_len: u32,
-    xdata_len: u32,
+    xtra_data_len: u32,
     token_idx: u32,
     errors_len: u32,
     field_state: FieldState,
@@ -33,7 +33,7 @@ pub const InternalState = struct {
     pub fn current(p: *Parse) InternalState {
         return if (p.mode == .extended) .{
             .nodes_len = @intCast(p.nodes.len),
-            .xdata_len = @intCast(p.extra_data.items.len),
+            .xtra_data_len = @intCast(p.extra_data.items.len),
             .token_idx = p.tok_i,
             .errors_len = @intCast(p.errors.items.len),
             .field_state = p.field_state,
@@ -46,7 +46,7 @@ pub const InternalState = struct {
     pub fn currentBacktrackDocCommentsTokens(p: *Parse, maybe_doc_comment_token_index: ?TokenIndex) InternalState {
         return if (p.mode == .extended) .{
             .nodes_len = @intCast(p.nodes.len),
-            .xdata_len = @intCast(p.extra_data.items.len),
+            .xtra_data_len = @intCast(p.extra_data.items.len),
             .token_idx = if (maybe_doc_comment_token_index) |doc_comment_token_index| if (doc_comment_token_index > 0) doc_comment_token_index - 1 else 0 else p.tok_i,
             .errors_len = @intCast(p.errors.items.len),
             .field_state = p.field_state,
@@ -318,7 +318,7 @@ const FieldState = union(enum) {
 
 fn storeState(p: *Parse, node_idx: Node.Index, pre: InternalState, aft: InternalState) Allocator.Error!void {
     if (p.mode != .extended) return;
-    try p.states.append(p.gpa, .{ .node_idx = node_idx, .range = .{ .pre = pre, .aft = aft } });
+    try p.root_decl_states.append(p.gpa, .{ .node_idx = node_idx, .range = .{ .pre = pre, .aft = aft } });
 }
 
 fn parseRootContainerMembers(p: *Parse) Error!Members {

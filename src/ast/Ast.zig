@@ -30,7 +30,7 @@ xtra_data: std.ArrayList(u32),
 extra_data: []u32,
 kind: Kind = .zig,
 mode: Mode = .standard,
-states: Parse.InternalStates,
+root_decl_states: Parse.InternalStates,
 
 errors: []const Error,
 
@@ -175,7 +175,7 @@ fn deinitNodesAndRelatedData(ast: *Ast) void {
     ast.nodes.deinit(gpa);
     ast.xtra_data.deinit(gpa);
     gpa.free(ast.errors);
-    ast.states.deinit(gpa);
+    ast.root_decl_states.deinit(gpa);
 }
 
 fn deinitAllButSourceBytes(ast: *Ast) void {
@@ -239,11 +239,11 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
         .nodes = .empty,
         .extra_data = .empty,
         .scratch = .empty,
-        .states = .empty,
+        .root_decl_states = .empty,
         .tok_i = 0,
     };
 
-    errdefer parser.states.deinit(gpa);
+    errdefer parser.root_decl_states.deinit(gpa);
 
     defer parser.errors.deinit(gpa);
     defer parser.nodes.deinit(gpa);
@@ -272,7 +272,7 @@ pub fn createFromBytesArray(gpa: Allocator, bytes: std.ArrayList(u8), kind: Kind
         .xtra_data = parser.extra_data,
         .extra_data = parser.extra_data.items[0..],
         .errors = errors,
-        .states = parser.states,
+        .root_decl_states = parser.root_decl_states,
     };
 
     return ast;
@@ -313,7 +313,7 @@ pub fn sourceIndexToTokenIndex(tree: *Ast, source_index: usize) Ast.TokenIndex {
     return upper_index;
 }
 
-fn replaceMalRange(
+fn spliceRange(
     gpa: Allocator,
     comptime T: type,
     dst_mal: *std.MultiArrayList(T),
@@ -368,21 +368,21 @@ fn replaceMalRange(
 }
 
 const AffectedIndices = struct {
-    byt_idx_lo: u32,
-    byt_idx_hi: u32,
-    tok_idx_lo: u32,
-    tok_idx_hi: u32,
+    byte_lo: u32,
+    byte_hi: u32,
+    token_lo: u32,
+    token_hi: u32,
 
     pub const default: @This() = .{
-        .byt_idx_lo = 0,
-        .byt_idx_hi = 0,
-        .tok_idx_lo = 0,
-        .tok_idx_hi = 0,
+        .byte_lo = 0,
+        .byte_hi = 0,
+        .token_lo = 0,
+        .token_hi = 0,
     };
 };
 
 // .. a bit fancy, a bit taxing on debug builds, but lessens noise
-fn Delta() type {
+fn IndexShift() type {
     return struct {
         op: enum {
             add,
@@ -420,57 +420,57 @@ fn Delta() type {
 fn updateTokens(
     ast: *Ast,
     prev_bytes_len: u32,
-    bytes_idx_lo: u32,
-    bytes_idx_hi: u32,
+    byte_lo: u32,
+    byte_hi: u32,
 ) !?AffectedIndices {
     // Below this size a full rebuild is cheaper than incremental surgery;
     // on null the caller re-creates everything from the new source bytes.
     if (ast.bytes.items.len < 20 or ast.tokens.len < 20) return null;
 
     var result: AffectedIndices = .{
-        .byt_idx_lo = bytes_idx_lo,
-        .byt_idx_hi = bytes_idx_hi,
-        .tok_idx_lo = undefined,
-        .tok_idx_hi = undefined,
+        .byte_lo = byte_lo,
+        .byte_hi = byte_hi,
+        .token_lo = undefined,
+        .token_hi = undefined,
     };
-    const bytes_delta: Delta() = .init(@intCast(ast.bytes.items.len), prev_bytes_len);
+    const bytes_delta: IndexShift() = .init(@intCast(ast.bytes.items.len), prev_bytes_len);
 
     // Always retokenize whole line(s), because .comment(s)
 
-    // Whenever deleteing at a line's end the '\n' char floats back to byt_idx_lo, ie
+    // Whenever deleteing at a line's end the '\n' char floats back to byte_lo, ie
     // `const a = 1;^`                      =>         `const a = 1^`
-    // removed ----^^---- new line char     =>         byt_idx_lo -^- new line char
-    if (ast.bytes.items[result.byt_idx_lo] == '\n' and result.byt_idx_lo > 0) result.byt_idx_lo -= 1; // skip it
+    // removed ----^^---- new line char     =>         byte_lo -^- new line char
+    if (ast.bytes.items[result.byte_lo] == '\n' and result.byte_lo > 0) result.byte_lo -= 1; // skip it
     // Find the previous '\n'
-    while (result.byt_idx_lo != 0 and ast.bytes.items[result.byt_idx_lo] != '\n') result.byt_idx_lo -= 1; // beginning of retok range
+    while (result.byte_lo != 0 and ast.bytes.items[result.byte_lo] != '\n') result.byte_lo -= 1; // beginning of retok range
 
     // Grab the token; sourceIndexToTokenIndex always returns the prev token if source_index between tokens
-    result.tok_idx_lo = ast.sourceIndexToTokenIndex(result.byt_idx_lo);
+    result.token_lo = ast.sourceIndexToTokenIndex(result.byte_lo);
     // if !=0 => we've grabbed the last token on the prev line
-    if (result.tok_idx_lo != 0 and result.tok_idx_lo < ast.tokens.len - 1) result.tok_idx_lo += 1; // first lower range affected token (to replace)
+    if (result.token_lo != 0 and result.token_lo < ast.tokens.len - 1) result.token_lo += 1; // first lower range affected token (to replace)
 
-    const start_source_index = if (result.tok_idx_lo == 0) 0 else result.byt_idx_lo;
+    const start_source_index = if (result.token_lo == 0) 0 else result.byte_lo;
 
-    // byt_idx_hi is the upper boundary of the bytes that were replaced;
+    // byte_hi is the upper boundary of the bytes that were replaced;
     // depending on the replacement bytes range, larger/smaller/eq,
     // calculate where it floated to
-    var upper_tokenize_byt_idx = bytes_delta.applyTo(result.byt_idx_hi);
+    var upper_byte_idx = bytes_delta.applyTo(result.byte_hi);
 
-    // upper_tokenize_byt_idx might be in the middle of a line =>
+    // upper_byte_idx might be in the middle of a line =>
     // more bytes to retokenize which will affect more tokens =>
-    // use the diff to adjust result.byt_idx_hi as the source_index for the upper, tokens affected, boundary
-    const prev_upper_tokenize_byt_idx: u32 = upper_tokenize_byt_idx;
+    // use the diff to adjust result.byte_hi as the source_index for the upper, tokens affected, boundary
+    const prev_upper_byte_idx: u32 = upper_byte_idx;
 
     const max_byte_idx = ast.bytes.items.len - 1;
     // Find the next '\n'
-    while (upper_tokenize_byt_idx < max_byte_idx and ast.bytes.items[upper_tokenize_byt_idx] != '\n') upper_tokenize_byt_idx += 1; // upper boundary of retok range
+    while (upper_byte_idx < max_byte_idx and ast.bytes.items[upper_byte_idx] != '\n') upper_byte_idx += 1; // upper boundary of retok range
 
-    // result.byt_idx_hi adjusted to the end of the line to retokenize
-    result.byt_idx_hi += upper_tokenize_byt_idx - prev_upper_tokenize_byt_idx;
+    // result.byte_hi adjusted to the end of the line to retokenize
+    result.byte_hi += upper_byte_idx - prev_upper_byte_idx;
     // Grab the token
-    result.tok_idx_hi = ast.sourceIndexToTokenIndex(result.byt_idx_hi);
+    result.token_hi = ast.sourceIndexToTokenIndex(result.byte_hi);
     // Find the next token that is on a _new line_, it will be the upper boundary of tokens to replace
-    while (ast.tokens.items(.start)[result.tok_idx_hi] < result.byt_idx_hi and result.tok_idx_hi < ast.tokens.len - 1) result.tok_idx_hi += 1;
+    while (ast.tokens.items(.start)[result.token_hi] < result.byte_hi and result.token_hi < ast.tokens.len - 1) result.token_hi += 1;
 
     var new_tokens: TokenList = .empty;
     try new_tokens.ensureTotalCapacity(ast.gpa, ast.tokens.len); // an overkill in 90%+ of the cases, but better than realloc'ing
@@ -483,7 +483,7 @@ fn updateTokens(
 
     while (true) {
         const token = tokenizer.next();
-        if (token.tag == .eof or (token.loc.start > upper_tokenize_byt_idx)) {
+        if (token.tag == .eof or (token.loc.start > upper_byte_idx)) {
             break;
         }
         try new_tokens.append(ast.gpa, .{
@@ -494,27 +494,27 @@ fn updateTokens(
 
     var tokens = ast.tokens.toMultiArrayList();
     const prev_tokens_len: u32 = @intCast(tokens.len);
-    const tokens_range_len = result.tok_idx_hi - result.tok_idx_lo;
+    const tokens_range_len = result.token_hi - result.token_lo;
 
-    try replaceMalRange(
+    try spliceRange(
         ast.gpa,
         TokenInfo,
         &tokens,
-        result.tok_idx_lo,
+        result.token_lo,
         tokens_range_len,
         &new_tokens,
     );
 
-    const tokens_delta: Delta() = .init(@intCast(tokens.len), prev_tokens_len);
+    const tokens_delta: IndexShift() = .init(@intCast(tokens.len), prev_tokens_len);
 
-    // We've modified tokens => tok_idx_hi might've flown off to a new place
-    result.tok_idx_hi = tokens_delta.applyTo(result.tok_idx_hi);
+    // We've modified tokens => token_hi might've flown off to a new place
+    result.token_hi = tokens_delta.applyTo(result.token_hi);
     // switch first, iterate after
     switch (bytes_delta.op) {
-        .add => for (tokens.items(.start)[result.tok_idx_hi..]) |*start| {
+        .add => for (tokens.items(.start)[result.token_hi..]) |*start| {
             start.* += bytes_delta.value;
         },
-        .sub => for (tokens.items(.start)[result.tok_idx_hi..]) |*start| {
+        .sub => for (tokens.items(.start)[result.token_hi..]) |*start| {
             start.* -= bytes_delta.value;
         },
         .nop => {},
@@ -528,11 +528,11 @@ fn updateTokens(
 pub fn update(
     ast: *Ast,
     prev_bytes_len: u32,
-    bytes_idx_lo: u32,
-    bytes_idx_hi: u32,
+    byte_lo: u32,
+    byte_hi: u32,
 ) Allocator.Error!void {
     ast.source = ast.bytes.items[0 .. ast.bytes.items.len - 1 :0];
-    if (try ast.updateTokens(prev_bytes_len, bytes_idx_lo, bytes_idx_hi)) |affected_indices| {
+    if (try ast.updateTokens(prev_bytes_len, byte_lo, byte_hi)) |affected_indices| {
         if (ast.kind == .zig) reuse: {
             if (!(try ast.reuseRootDecls(affected_indices))) break :reuse;
             return;
@@ -545,29 +545,29 @@ pub fn update(
 }
 
 fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
-    if (ast.*.states.items.len < 2) return false; // Nothing to reuse
-    const root_decl_idx = for (ast.*.states.items, 0..) |state, root_decl_idx| {
+    if (ast.*.root_decl_states.items.len < 2) return false; // Nothing to reuse
+    const root_decl_idx = for (ast.*.root_decl_states.items, 0..) |state, root_decl_idx| {
         const aft = state.range.aft;
-        if (indices.tok_idx_lo > aft.token_idx and aft.errors_len == 0) continue;
+        if (indices.token_lo > aft.token_idx and aft.errors_len == 0) continue;
         if (root_decl_idx == 0) return false;
         break root_decl_idx - 1;
     } else return false;
 
     const gpa = ast.gpa;
 
-    const state = ast.states.items[root_decl_idx];
+    const state = ast.root_decl_states.items[root_decl_idx];
     // `pre.token_idx` was captured against the pre-update token list. The
     // selection above should keep it below the post-update length; this is
     // the backstop — on violation, fall back to a full node recreate rather
     // than parsing from a stale index.
     if (!(state.range.pre.token_idx < ast.tokens.len)) return false;
 
-    var scratch: std.ArrayList(Node.Index) = try .initCapacity(gpa, ast.states.items.len);
-    ast.states.items.len = root_decl_idx;
-    for (ast.*.states.items) |pstate| scratch.appendAssumeCapacity(pstate.node_idx);
+    var scratch: std.ArrayList(Node.Index) = try .initCapacity(gpa, ast.root_decl_states.items.len);
+    ast.root_decl_states.items.len = root_decl_idx;
+    for (ast.*.root_decl_states.items) |pstate| scratch.appendAssumeCapacity(pstate.node_idx);
 
     ast.nodes.len = state.range.pre.nodes_len;
-    ast.xtra_data.items.len = state.range.pre.xdata_len;
+    ast.xtra_data.items.len = state.range.pre.xtra_data_len;
 
     var parser: Parse = .{
         .gpa = gpa,
@@ -578,7 +578,7 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
         .nodes = ast.nodes.toMultiArrayList(),
         .extra_data = ast.xtra_data,
         .scratch = scratch,
-        .states = ast.states,
+        .root_decl_states = ast.root_decl_states,
         .tok_i = state.range.pre.token_idx,
         .field_state = state.range.pre.field_state,
         .last_field = state.range.pre.last_field,
@@ -601,7 +601,7 @@ fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
     ast.*.xtra_data = parser.extra_data;
     ast.*.extra_data = parser.extra_data.items[0..];
     ast.*.errors = errors;
-    ast.*.states = parser.states;
+    ast.*.root_decl_states = parser.root_decl_states;
 
     return true;
 }
@@ -612,7 +612,7 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
     ast.*.nodes.deinit(ast.gpa);
     ast.*.xtra_data.deinit(gpa);
     gpa.free(ast.*.errors);
-    ast.*.states.deinit(ast.*.gpa);
+    ast.*.root_decl_states.deinit(ast.*.gpa);
 
     var parser: Parse = .{
         .gpa = gpa,
@@ -623,7 +623,7 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
         .nodes = .empty,
         .extra_data = .empty,
         .scratch = .empty,
-        .states = .empty,
+        .root_decl_states = .empty,
         .tok_i = 0,
     };
     defer parser.errors.deinit(gpa);
@@ -647,7 +647,7 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
     ast.*.xtra_data = parser.extra_data;
     ast.*.extra_data = parser.extra_data.items[0..];
     ast.*.errors = errors;
-    ast.*.states = parser.states;
+    ast.*.root_decl_states = parser.root_decl_states;
 }
 
 // renderAlloc/render/Render are live upstream; disabled here because
