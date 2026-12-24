@@ -1044,10 +1044,7 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     // than parsing from a stale index.
     if (!(state.range.pre.token_idx < ast.tokens.len)) return false;
 
-    var scratch: std.ArrayList(Node.Index) = try .initCapacity(gpa, ast.root_decl_states.items.len);
     ast.root_decl_states.items.len = root_decl_idx;
-    for (ast.*.root_decl_states.items) |pstate| scratch.appendAssumeCapacity(pstate.node_idx);
-
     ast.nodes.len = state.range.pre.nodes_len;
     ast.xtra_data.items.len = state.range.pre.xtra_data_len;
 
@@ -1057,17 +1054,35 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
         .source = ast.source,
         .tokens = ast.tokens,
         .errors = .empty,
-        .nodes = ast.nodes.toMultiArrayList(),
-        .extra_data = ast.xtra_data,
-        .scratch = scratch,
-        .root_decl_states = ast.root_decl_states,
+        .nodes = .empty,
+        .extra_data = .empty,
+        .scratch = .empty,
+        .root_decl_states = .empty,
         .tok_i = state.range.pre.token_idx,
         .field_state = state.range.pre.field_state,
         .last_field = state.range.pre.last_field,
     };
-
     defer parser.errors.deinit(gpa);
     defer parser.scratch.deinit(gpa);
+
+    // The parser appends to the node-side containers while it parses, and
+    // list growth reallocates: sharing the tree's buffers would free memory
+    // the tree still points at mid-parse, so an OOM would leave ast.*
+    // dangling and destroy() invalid-free. The parser works on owned copies
+    // (as recreateNodes does). The errdeirs reference the parser's fields,
+    // which growth updates in place -- a snapshot taken before parsing
+    // would dangle at the freed old buffer. On failure the tree keeps the
+    // buffers it owns; on success the copies are published in place of the
+    // tree's, each old buffer freed just after its replacement.
+    errdefer parser.nodes.deinit(gpa);
+    errdefer parser.extra_data.deinit(gpa);
+    errdefer parser.root_decl_states.deinit(gpa);
+
+    parser.nodes = try ast.nodes.toMultiArrayList().clone(gpa);
+    parser.extra_data = try ast.xtra_data.clone(gpa);
+    parser.root_decl_states = try ast.root_decl_states.clone(gpa);
+    parser.scratch = try std.ArrayList(Node.Index).initCapacity(gpa, ast.root_decl_states.items.len);
+    for (ast.*.root_decl_states.items) |pstate| parser.scratch.appendAssumeCapacity(pstate.node_idx);
 
     switch (ast.kind) {
         .zig => try parser.parseRoot(),
@@ -1081,15 +1096,20 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     // before the toOwnedSlice above would dangle ast.*.errors on OOM.
     gpa.free(ast.*.errors);
 
-    // The assignments below need no free-after-secure ordering: unlike the
-    // errors, parser.nodes and parser.extra_data wrap buffers the tree
-    // already owned (initialized from ast above), so re-binding them frees
-    // no old allocation and dangles nothing on OOM.
+    // Publish the copies, freeing each old buffer only once its replacement
+    // is secured; toOwnedSlice cannot fail, so no failing call sits between
+    // a deinit and its assignment.
+    var old_nodes = ast.*.nodes;
     ast.*.nodes = parser.nodes.toOwnedSlice();
+    old_nodes.deinit(gpa);
+    var old_xtra = ast.*.xtra_data;
     ast.*.xtra_data = parser.extra_data;
+    old_xtra.deinit(gpa);
     ast.*.extra_data = parser.extra_data.items[0..];
     ast.*.errors = errors;
+    var old_states = ast.*.root_decl_states;
     ast.*.root_decl_states = parser.root_decl_states;
+    old_states.deinit(gpa);
 
     return true;
 }
@@ -5698,6 +5718,59 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
         editAndUpdate(&ast, s2, s2 + 1, "") catch {};
 
         ast.destroy(); // safe after a failed update is part of the contract
+    }
+}
+
+test "update: OOM in reuseRootDecls leaves a destroyable, leak-free tree" {
+    // The reuse path reparses from a mid-file decl. The parser appends to
+    // the node-side containers while it parses, and growth reallocates: if
+    // the parser shares the tree's buffers, an OOM mid-parse leaves ast.*
+    // pointing at freed memory and destroy() invalid-frees. The sweep makes
+    // every allocation index fail in turn, so growth-induced OOMs land
+    // inside the reuse parse; the tree must stay destroyable and balanced.
+    var big: std.ArrayList(u8) = .empty;
+    defer big.deinit(testing.allocator);
+    {
+        var i: usize = 0;
+        while (i < 200) : (i += 1) {
+            var line: [32]u8 = undefined;
+            const s = try std.fmt.bufPrint(&line, "const c{d} = {d};\n", .{ i, i });
+            try big.appendSlice(testing.allocator, s);
+        }
+    }
+    const src = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n";
+    const decl = "const c = 3;";
+
+    // Probe the allocation counts: creation alone (the sweep starts past
+    // it, so creation never fails) and the whole create + reuse update.
+    var probe = std.testing.FailingAllocator.init(std.testing.allocator, .{});
+    const n_create, const total = blk: {
+        var bytes: std.ArrayList(u8) = .empty;
+        try bytes.appendSlice(probe.allocator(), src);
+        try bytes.append(probe.allocator(), 0);
+        var ast = try Ast.createFromBytesArray(probe.allocator(), bytes, .zig, .extended);
+        defer ast.destroy();
+        const n = probe.allocations;
+        const lo = std.mem.indexOf(u8, ast.source, decl).?;
+        try ast.update(&.{.{ .lo = @intCast(lo), .hi = @intCast(lo + decl.len), .text = big.items }});
+        break :blk .{ n, probe.allocations };
+    };
+
+    var i: usize = n_create;
+    while (i <= total) : (i += 1) {
+        var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
+        var bytes: std.ArrayList(u8) = .empty;
+        try bytes.appendSlice(fa.allocator(), src); // i >= n_create: cannot fail
+        try bytes.append(fa.allocator(), 0);
+        var ast = try Ast.createFromBytesArray(fa.allocator(), bytes, .zig, .extended);
+        const lo = std.mem.indexOf(u8, ast.source, decl).?;
+        ast.update(&.{.{ .lo = @intCast(lo), .hi = @intCast(lo + decl.len), .text = big.items }}) catch {
+            ast.destroy(); // safe after a failed update is part of the contract
+            try testing.expectEqual(fa.deallocations, fa.allocations); // leak-free
+            continue;
+        };
+        ast.destroy();
+        try testing.expectEqual(fa.deallocations, fa.allocations);
     }
 }
 
