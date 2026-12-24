@@ -117,6 +117,21 @@ fn classifyRanges(resolved: []const ResolvedRange, ambiguous: bool) BatchMode {
     return .precise;
 }
 
+/// Whether two ranges' effective spans overlap, normalizing inverted
+/// ranges (which degrade to insertions at `lo`) to their bounds. Touching
+/// endpoints count as disjoint, matching classifyRanges. The ranges carry
+/// their own application frames, so this approximates the resolved
+/// classifier's overlap test; a misfire only changes the mechanism
+/// (sequential single-range updates compose to the same result), never
+/// the outcome.
+fn spansOverlap(a: EditRange, b: EditRange) bool {
+    const a_lo = @min(a.lo, a.hi);
+    const a_hi = @max(a.lo, a.hi);
+    const b_lo = @min(b.lo, b.hi);
+    const b_hi = @max(b.lo, b.hi);
+    return a_lo < b_hi and b_lo < a_hi;
+}
+
 /// Index into `tokens`.
 pub const TokenIndex = u32;
 
@@ -925,6 +940,21 @@ pub fn update(
     ranges: []const EditRange,
 ) Allocator.Error!void {
     if (ranges.len == 0) return;
+
+    // An overlapping pair is cheaper decomposed than windowed: each
+    // single-range update is precise+surgical in its own frame, and
+    // composing them yields the batch's sequential semantics (measured
+    // ~0.77x of the retok-to-eof window on a 1.5MB fixture). Beyond a
+    // pair the per-step reuse reparse dominates, so larger overlapping
+    // batches keep the window. The size guard mirrors the rebuild gate
+    // below: tiny files rebuild once, not twice.
+    if (ranges.len == 2 and spansOverlap(ranges[0], ranges[1]) and
+        ast.bytes.items.len >= 20 and ast.tokens.len >= 20)
+    {
+        try update(ast, ranges[0..1]);
+        try update(ast, ranges[1..2]);
+        return;
+    }
 
     var eff: std.ArrayList(Eff) = .empty;
     defer eff.deinit(ast.gpa);
@@ -5344,14 +5374,15 @@ test "classify: disjoint precise, overlapping wide, ambiguous rebuild" {
     try testing.expectEqual(BatchMode.rebuild, classifyRanges(&overlapping, true));
 }
 
-test "update: overlapping spans take the wide path" {
+test "update: overlapping pair decomposes to sequential singles" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     // Range 0 deletes "42"; range 1's post-delete coords cover the space
     // before the seam and the ';' after it: undoing range 0 stretches its
     // pre-edit span over the deleted region, so the spans overlap and no
-    // per-region window exists. One retok window to eof represents the
-    // batch; the oracle checks the result against a fresh parse.
+    // per-region window exists. The pair decomposes into two single-range
+    // updates (their composition is the batch's sequential semantics);
+    // the oracle checks the result against a fresh parse.
     const v = std.mem.indexOf(u8, test_source, "42").?;
     try ast.update(&.{
         .{ .lo = @intCast(v), .hi = @intCast(v + 2), .text = "" },
@@ -5360,12 +5391,12 @@ test "update: overlapping spans take the wide path" {
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
-test "update: range spanning a deletion seam takes the wide path" {
+test "update: seam-straddling pair decomposes to sequential singles" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     // Delete "42", then replace the seam itself (space + ';'): the range
     // covers bytes from before and after the deleted region in the
-    // post-delete state, straddling the seam. Same wide path.
+    // post-delete state, straddling the seam. Same decomposition.
     const v = std.mem.indexOf(u8, test_source, "42").?;
     try ast.update(&.{
         .{ .lo = @intCast(v), .hi = @intCast(v + 2), .text = "" },
@@ -5412,6 +5443,31 @@ test "update: edit inside earlier inserted text rebuilds" {
     });
     try testing.expect(std.mem.indexOf(u8, ast.source, "//X trailing") != null);
     try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: overlapping batch equals sequential single-range updates" {
+    // A batch's defining semantics are sequential application: range k's
+    // coordinates refer to the buffer state the preceding ranges produce.
+    // An overlapping two-range batch must land on the state the same two
+    // ranges produce as single updates in order — both the decomposed
+    // pair path and the window path have to honor it, and a swapped
+    // application order lands on different bytes.
+    var ast_batch = try makeTestAst(testing.allocator, .extended);
+    var ast_seq = try makeTestAst(testing.allocator, .extended);
+    defer ast_batch.destroy();
+    defer ast_seq.destroy();
+
+    const v = std.mem.indexOf(u8, test_source, "42").?;
+    const r0 = EditRange{ .lo = @intCast(v), .hi = @intCast(v + 2), .text = "" };
+    const r1 = EditRange{ .lo = @intCast(v - 1), .hi = @intCast(v + 1), .text = " 7;" };
+    try ast_batch.update(&.{ r0, r1 });
+    try editAndUpdate(&ast_seq, r0.lo, r0.hi, r0.text);
+    try editAndUpdate(&ast_seq, r1.lo, r1.hi, r1.text);
+
+    try testing.expectEqualSlices(u8, ast_seq.source, ast_batch.source);
+    try testing.expectEqual(ast_seq.tokens.len, ast_batch.tokens.len);
+    try testing.expectEqualSlices(ByteOffset, ast_seq.tokens.items(.start), ast_batch.tokens.items(.start));
+    try expectMatchesFreshParse(testing.allocator, &ast_batch);
 }
 
 test "update: empty batch is a no-op" {
