@@ -56,6 +56,67 @@ pub const TokenInfo = struct {
 pub const TokenList = std.MultiArrayList(TokenInfo);
 pub const NodeList = std.MultiArrayList(Node);
 
+/// One replacement in an `update()` batch. `lo`/`hi` name the replaced range
+/// in the document state produced by the preceding ranges of the same batch
+/// (LSP `didChange` semantics: the first range uses pre-edit coordinates,
+/// each later range the state after its predecessor was applied); `text`
+/// replaces it. The engine splices the bytes itself, so the batch and the
+/// buffer can never disagree.
+pub const EditRange = struct {
+    lo: ByteOffset,
+    hi: ByteOffset,
+    text: []const u8,
+};
+
+/// A resolved EditRange expressed in both frames the engine needs:
+/// `old_lo`/`old_hi` in pre-edit coordinates (for removing old tokens),
+/// `new_lo`/`new_hi` as the replacement text's position in the final buffer
+/// (for retokenization), plus the signed length change.
+const ResolvedRange = struct {
+    old_lo: ByteOffset,
+    old_hi: ByteOffset,
+    new_lo: ByteOffset,
+    new_hi: ByteOffset,
+    new_len: ByteOffset,
+    delta: i64,
+};
+
+/// A range's effective span after splicing clamping, in the buffer state its
+/// range was applied to. Recorded by spliceRanges for resolveRanges' frame
+/// math; `lo` is also where the range's replacement text starts in that state.
+const Eff = struct {
+    lo: ByteOffset,
+    hi: ByteOffset,
+};
+
+/// How a batch is represented in the token surgery.
+const BatchMode = enum {
+    /// Pre-edit spans pairwise disjoint (touching endpoints included):
+    /// per-region line windows, tokens outside them kept and shifted.
+    precise,
+    /// Spans overlap in the pre-edit frame (a range straddling text an
+    /// earlier range inserted, or the seam of an earlier deletion): legal
+    /// under sequential semantics, but no per-region window exists - one
+    /// retok window from the first affected line to eof represents it. The
+    /// final bytes are the sequential splice's result, so retokenizing them
+    /// is correct however the edits interleaved.
+    wide,
+    /// A range points inside text an earlier range inserted: no unique
+    /// pre-edit position - full rebuild.
+    rebuild,
+};
+
+fn classifyRanges(resolved: []const ResolvedRange, ambiguous: bool) BatchMode {
+    if (ambiguous) return .rebuild;
+    for (resolved, 0..) |a, i| {
+        for (resolved[0..i]) |b| {
+            // Strict inequalities: touching endpoints are disjoint.
+            if (a.old_lo < b.old_hi and b.old_lo < a.old_hi) return .wide;
+        }
+    }
+    return .precise;
+}
+
 /// Index into `tokens`.
 pub const TokenIndex = u32;
 
@@ -347,273 +408,372 @@ pub fn sourceIndexToTokenIndex(tree: *Ast, source_index: usize) Ast.TokenIndex {
     return upper_index;
 }
 
-/// Replaces dst_mal[start..start+len] with the full contents of src_mal,
-/// growing or shrinking dst_mal as needed. Generic over MultiArrayList
-/// element structs.
-fn spliceRange(
-    gpa: Allocator,
-    comptime T: type,
-    dst_mal: *std.MultiArrayList(T),
-    start: usize,
-    len: usize,
-    src_mal: *std.MultiArrayList(T),
+/// Splices the batch into `bytes` in array order - each range's `lo`/`hi` in
+/// the document state produced by the preceding ranges - so the buffer and
+/// the batch agree by construction. Clamped to the content length (the NUL
+/// sentinel is never replaced); an inverted range degrades to an insertion
+/// at `lo`. Records each range's effective span for resolveRanges.
+fn spliceRanges(
+    ast: *Ast,
+    ranges: []const EditRange,
+    out: *std.ArrayList(Eff),
 ) Allocator.Error!void {
-    const Elem = switch (@typeInfo(T)) {
-        .@"struct" => T,
-        else => @compileError(
-            \\This fn only supports structs,
-            \\see MultiArrayList.Elem on how to implement support for tagged unions.
-        ),
-    };
+    for (ranges) |r| {
+        const content_end: ByteOffset = @intCast(ast.bytes.items.len - 1);
+        const lo = @min(r.lo, content_end);
+        const hi = @max(@min(r.hi, content_end), lo);
+        try ast.bytes.replaceRange(ast.gpa, lo, hi - lo, r.text);
+        try out.append(ast.gpa, .{ .lo = lo, .hi = hi });
+    }
+}
 
-    if ((len < src_mal.len) and ((dst_mal.len + (src_mal.len - len)) > dst_mal.capacity))
-        try dst_mal.ensureUnusedCapacity(gpa, @max(dst_mal.len + (src_mal.len - len), 4096));
+/// Expresses each range in pre-edit coordinates by undoing the preceding
+/// ranges in reverse application order: a position at or past a committed
+/// range's inserted text shifts back by that range's delta; a position
+/// inside the inserted text has no unique pre-edit position and sets
+/// `ambiguous` (the batch then takes the rebuild path). Pure with respect to
+/// the tree and the buffer: nothing is mutated on any exit.
+fn resolveRanges(
+    ast: *const Ast,
+    ranges: []const EditRange,
+    eff: []const Eff,
+    out: *std.ArrayList(ResolvedRange),
+    ambiguous: *bool,
+) Allocator.Error!void {
+    for (ranges, eff) |r, e| {
+        var lo: i64 = e.lo;
+        var hi: i64 = e.hi;
+        var j = out.items.len;
+        while (j > 0) {
+            j -= 1;
+            const text_lo: i64 = eff[j].lo;
+            const text_hi: i64 = text_lo + @as(i64, @intCast(ranges[j].text.len));
+            if ((lo >= text_lo and lo < text_hi) or (hi >= text_lo and hi < text_hi)) {
+                ambiguous.* = true;
+                return;
+            }
+            const delta_j: i64 = @as(i64, @intCast(ranges[j].text.len)) - @as(i64, eff[j].hi - eff[j].lo);
+            if (lo >= text_hi) lo -= delta_j;
+            if (hi >= text_hi) hi -= delta_j;
+        }
 
-    var dst_slices = dst_mal.slice();
-    const src_slices = src_mal.slice();
-    const fields_count = comptime std.meta.fieldNames(Elem).len;
+        const delta: i64 = @as(i64, @intCast(r.text.len)) - @as(i64, e.hi - e.lo);
+        try out.append(ast.gpa, .{
+            .old_lo = @intCast(lo),
+            .old_hi = @intCast(hi),
+            .new_len = @intCast(r.text.len),
+            .delta = delta,
+            // Filled by sortAndLocate, which needs the sort order.
+            .new_lo = undefined,
+            .new_hi = undefined,
+        });
+    }
+}
 
-    if (len == src_mal.len) {
-        inline for (0..fields_count) |field_index| {
-            const dst_field_slice = dst_slices.items(@fromBackingInt(@intCast(field_index)));
-            const src_field_slice = src_slices.items(@fromBackingInt(@intCast(field_index)));
-            @memcpy(dst_field_slice[start..][0..src_field_slice.len], src_field_slice);
+/// Sorts resolved ranges by pre-edit position - stable, so equal positions
+/// keep array order (the order same-point insertions appear) - and fills
+/// each range's replacement-text position in the final buffer: a region's
+/// text starts at its pre-edit position plus the deltas of all regions
+/// before it. Requires pairwise disjoint spans (BatchMode.precise), so no
+/// interleaving.
+fn sortAndLocate(resolved: []ResolvedRange) void {
+    if (resolved.len > 1) {
+        for (1..resolved.len) |i| {
+            var j = i;
+            while (j > 0 and resolved[j - 1].old_lo > resolved[j].old_lo) {
+                std.mem.swap(ResolvedRange, &resolved[j - 1], &resolved[j]);
+                j -= 1;
+            }
         }
-    } else if (len < src_mal.len) {
-        const xtra_len = src_mal.len - len;
-        const prev_len = dst_slices.len;
-        dst_slices.len += xtra_len;
-        inline for (0..fields_count) |field_index| {
-            const dst_field_slice = dst_slices.items(@fromBackingInt(@intCast(field_index)));
-            const src_field_slice = src_slices.items(@fromBackingInt(@intCast(field_index)));
-            @memmove(dst_field_slice[start + len + xtra_len ..], dst_field_slice[start + len .. prev_len]);
-            @memcpy(dst_field_slice[start..][0..src_mal.len], src_field_slice);
-        }
-    } else {
-        const shrink_len = len - src_mal.len;
-        inline for (0..fields_count) |field_index| {
-            const dst_field_slice = dst_slices.items(@fromBackingInt(@intCast(field_index)));
-            const src_field_slice = src_slices.items(@fromBackingInt(@intCast(field_index)));
-            @memcpy(dst_field_slice[start..][0..src_mal.len], src_field_slice);
-            const to_move = dst_field_slice[start + len ..];
-            @memmove(dst_field_slice[start + len - shrink_len ..][0..to_move.len], to_move);
-        }
-        dst_slices.len -= shrink_len;
     }
 
-    dst_mal.len = dst_slices.len;
+    var cum: i64 = 0;
+    for (resolved) |*r| {
+        r.new_lo = @intCast(@as(i64, r.old_lo) + cum);
+        r.new_hi = @intCast(@as(i64, r.new_lo) + r.new_len);
+        cum += r.delta;
+    }
 }
 
-/// Bounds of the region an edit touched, as computed by updateTokens and
-/// consumed by reuseRootDecls: byte_lo/byte_hi bracket the retokenized span
-/// (whole lines, hi inclusive), token_lo is the first replaced token and
-/// token_hi the first token after it (exclusive).
-const AffectedIndices = struct {
-    byte_lo: u32,
-    byte_hi: u32,
-    token_lo: u32,
-    token_hi: u32,
-
-    pub const default: @This() = .{
-        .byte_lo = 0,
-        .byte_hi = 0,
-        .token_lo = 0,
-        .token_hi = 0,
-    };
+/// One merged retok window: the old-token window it replaces and the
+/// final-buffer byte span it retokenizes.
+const Group = struct {
+    token_lo: u32, // first replaced old token
+    token_hi: u32, // first old token after the replaced window
+    retok_start: usize, // retok span start, final-buffer coords
+    retok_upper: usize, // retok span end ('\n' position or eof), final-buffer coords
+    delta: i64, // summed length change of the group's ranges
 };
 
-/// Precomputed add/sub/nop shift for applying a known length change to
-/// indices. Encodes the delta as (op, u32 magnitude) instead of a signed
-/// value: Zig has no clean way to apply a signed delta to a u32 index the way
-/// C does with ptrdiff_t, and the u32 magnitude keeps each shift a tight
-/// add/sub. Each site branches on the op once instead of re-comparing lengths
-/// (the switch is taxing per-element in debug builds).
-fn IndexShift() type {
-    return struct {
-        op: enum {
-            add,
-            sub,
-            nop,
-        } = .nop,
-        value: u32 = 0,
+/// Assembles the final token list in one forward pass: untouched old tokens
+/// carry the cumulative delta of all preceding groups; retok spans contribute
+/// fresh tokens already in final-buffer coords. The retok loop breaks at .eof
+/// without appending it while old tokens remain after the window (eof is
+/// retained/shifted with the tail); a window covering the tail
+/// (token_hi == tokens.len) appends it from the retok. Returns the index of
+/// the first affected old token.
+fn assembleTokens(ast: *Ast, groups: []const Group) Allocator.Error!TokenIndex {
+    assert(groups.len > 0);
+    const old_tags = ast.tokens.items(.tag);
+    const old_starts = ast.tokens.items(.start);
 
-        const Self = @This();
+    var out_tokens: TokenList = .empty;
+    errdefer out_tokens.deinit(ast.gpa); // success moves the buffer into the tree (toOwnedSlice); on failure only this runs
+    try out_tokens.ensureTotalCapacity(ast.gpa, ast.tokens.len); // overkill in 90%+ of the cases, but better than realloc'ing
 
-        pub fn init(current_value: u32, prev_value: u32) Self {
-            return if (current_value > prev_value) .{ // addition is most likely in source code
-                .op = .add,
-                .value = @intCast(current_value - prev_value),
-            } else if (current_value < prev_value) .{ // followed by subtraction (deletion)
-                .op = .sub,
-                .value = @intCast(prev_value - current_value),
-            } else .{ // equal lens (same len rename/replace case)
-                .op = .nop,
-                .value = 0,
-            };
+    var cursor: u32 = 0; // next untouched old token
+    var shift: i64 = 0; // cumulative byte shift for old tokens
+    for (groups) |g| {
+        while (cursor < g.token_lo) : (cursor += 1) {
+            try out_tokens.append(ast.gpa, .{
+                .tag = old_tags[cursor],
+                .start = @intCast(@as(i64, old_starts[cursor]) + shift),
+            });
         }
-
-        pub fn applyTo(self: *const Self, value: u32) u32 {
-            return switch (self.op) {
-                .add => value + self.value,
-                .sub => value - self.value,
-                .nop => value,
-            };
+        var tokenizer: Tokenizer = .{
+            .buffer = ast.source,
+            .index = g.retok_start,
+        };
+        while (true) {
+            const token = tokenizer.next();
+            if (token.tag == .eof) {
+                if (g.token_hi == ast.tokens.len) {
+                    try out_tokens.append(ast.gpa, .{
+                        .tag = token.tag,
+                        .start = @as(u32, @intCast(token.loc.start)),
+                    });
+                }
+                break;
+            }
+            if (token.loc.start > g.retok_upper) break;
+            try out_tokens.append(ast.gpa, .{
+                .tag = token.tag,
+                .start = @as(u32, @intCast(token.loc.start)),
+            });
         }
-    };
-}
-
-/// Retokenizes the whole lines around an edit and splices the new tokens in
-/// place, then shifts every following token start by the byte delta. Returns
-/// the affected bounds, or null when the tree is too small for incremental
-/// surgery to pay off — the caller then rebuilds from scratch.
-fn updateTokens(
-    ast: *Ast,
-    prev_bytes_len: u32,
-    byte_lo: u32,
-    byte_hi: u32,
-) !?AffectedIndices {
-    // Below this size a full rebuild is cheaper than incremental surgery;
-    // on null the caller re-creates everything from the new source bytes.
-    if (ast.bytes.items.len < 20 or ast.tokens.len < 20) return null;
-
-    // The caller mutates `bytes` in place and must keep the trailing NUL.
-    assert(ast.bytes.items[ast.bytes.items.len - 1] == 0);
-
-    var result: AffectedIndices = .{
-        .byte_lo = byte_lo,
-        .byte_hi = byte_hi,
-        .token_lo = undefined,
-        .token_hi = undefined,
-    };
-    const bytes_delta: IndexShift() = .init(@intCast(ast.bytes.items.len), prev_bytes_len);
-
-    // Always retokenize whole line(s), because .comment(s)
-
-    // Whenever deleteing at a line's end the '\n' char floats back to byte_lo, ie
-    // `const a = 1;^`                      =>         `const a = 1^`
-    // removed ----^^---- new line char     =>         byte_lo -^- new line char
-    if (ast.bytes.items[result.byte_lo] == '\n' and result.byte_lo > 0) result.byte_lo -= 1; // skip it
-    // Find the previous '\n'
-    while (result.byte_lo != 0 and ast.bytes.items[result.byte_lo] != '\n') result.byte_lo -= 1; // beginning of retok range
-
-    // Grab the token; sourceIndexToTokenIndex always returns the prev token if source_index between tokens
-    result.token_lo = ast.sourceIndexToTokenIndex(result.byte_lo);
-    // if !=0 => we've grabbed the last token on the prev line
-    if (result.token_lo != 0 and result.token_lo < ast.tokens.len - 1) result.token_lo += 1; // first lower range affected token (to replace)
-
-    const start_source_index = if (result.token_lo == 0) 0 else result.byte_lo;
-
-    // byte_hi is the upper boundary of the bytes that were replaced;
-    // depending on the replacement bytes range, larger/smaller/eq,
-    // calculate where it floated to
-    var upper_byte_idx = bytes_delta.applyTo(result.byte_hi);
-
-    // upper_byte_idx might be in the middle of a line =>
-    // more bytes to retokenize which will affect more tokens =>
-    // use the diff to adjust result.byte_hi as the source_index for the upper, tokens affected, boundary
-    const prev_upper_byte_idx: u32 = upper_byte_idx;
-
-    const max_byte_idx = ast.bytes.items.len - 1;
-    // Find the next '\n'
-    while (upper_byte_idx < max_byte_idx and ast.bytes.items[upper_byte_idx] != '\n') upper_byte_idx += 1; // upper boundary of retok range
-
-    // Mixed coordinates: `upper_byte_idx` is NEW-source coords, `result.byte_hi`
-    // still indexes OLD tokens; adding the delta re-expresses the upper bound in
-    // NEW coords. The retok loop below breaks at `.eof` without appending it
-    // (eof is retained/shifted separately), so the overlap window [adjusted
-    // byte_hi, upper] — only ever holding eof for inserts, empty for deletes —
-    // never duplicates or drops a boundary token.
-    result.byte_hi += upper_byte_idx - prev_upper_byte_idx;
-    // Grab the token
-    result.token_hi = ast.sourceIndexToTokenIndex(result.byte_hi);
-    // Find the next token that is on a _new line_, it will be the upper boundary of tokens to replace
-    while (ast.tokens.items(.start)[result.token_hi] < result.byte_hi and result.token_hi < ast.tokens.len - 1) result.token_hi += 1;
-
-    // The boundary arithmetic above yields an ordered retok byte range and an
-    // ordered token range; asserted so a regression trips in debug builds (the
-    // fuzz test exercises these). byte_hi is a comparison boundary, not a
-    // bytes index: for a delete it is `upper + |delta|` and may legitimately
-    // exceed the source length. Safe — its only consumers compare it
-    // (sourceIndexToTokenIndex clamps past-the-end to the eof token).
-    assert(result.byte_lo <= result.byte_hi);
-    assert(result.token_lo <= result.token_hi);
-
-    var new_tokens: TokenList = .empty;
-    try new_tokens.ensureTotalCapacity(ast.gpa, ast.tokens.len); // an overkill in 90%+ of the cases, but better than realloc'ing
-    defer new_tokens.deinit(ast.gpa);
-
-    var tokenizer: Tokenizer = .{
-        .buffer = ast.source,
-        .index = start_source_index,
-    };
-
-    while (true) {
-        const token = tokenizer.next();
-        if (token.tag == .eof or (token.loc.start > upper_byte_idx)) {
-            break;
-        }
-        try new_tokens.append(ast.gpa, .{
-            .tag = token.tag,
-            .start = @as(u32, @intCast(token.loc.start)),
+        cursor = g.token_hi; // drop the replaced window
+        shift += g.delta;
+    }
+    while (cursor < ast.tokens.len) : (cursor += 1) {
+        try out_tokens.append(ast.gpa, .{
+            .tag = old_tags[cursor],
+            .start = @intCast(@as(i64, old_starts[cursor]) + shift),
         });
     }
 
-    var tokens = ast.tokens.toMultiArrayList();
-    const prev_tokens_len: u32 = @intCast(tokens.len);
-    const tokens_range_len = result.token_hi - result.token_lo;
-
-    try spliceRange(
-        ast.gpa,
-        TokenInfo,
-        &tokens,
-        result.token_lo,
-        tokens_range_len,
-        &new_tokens,
-    );
-
-    const tokens_delta: IndexShift() = .init(@intCast(tokens.len), prev_tokens_len);
-
-    // We've modified tokens => token_hi might've flown off to a new place
-    result.token_hi = tokens_delta.applyTo(result.token_hi);
-    // switch first, iterate after
-    switch (bytes_delta.op) {
-        .add => for (tokens.items(.start)[result.token_hi..]) |*start| {
-            start.* += bytes_delta.value;
-        },
-        .sub => for (tokens.items(.start)[result.token_hi..]) |*start| {
-            start.* -= bytes_delta.value;
-        },
-        .nop => {},
-    }
-
-    ast.*.tokens = tokens.toOwnedSlice();
-
-    return result;
+    // Secure the new buffer, then release the old one: freeing before the
+    // assignment would dangle ast.*.tokens if anything between failed.
+    var old_tokens = ast.*.tokens;
+    ast.*.tokens = out_tokens.toOwnedSlice();
+    old_tokens.deinit(ast.gpa);
+    return groups[0].token_lo;
 }
 
-/// Applies an edit already made in `bytes` (the caller replaced the range
-/// keeping the NUL sentinel) to tokens and nodes. byte_lo/byte_hi name the
-/// replaced range in OLD-source coordinates; prev_bytes_len is the pre-edit
-/// `bytes.items.len` (sentinel included). Tokens update in place; nodes are
-/// reused (zig + extended, when possible) or recreated. Afterwards the tree
-/// matches a fresh full parse of the edited source; toStdAst() results are
-/// invalidated by any update().
+/// Retokenizes from the line start of the earliest pre-edit position to eof:
+/// the window representing an overlapping (BatchMode.wide) batch. Every edit
+/// starts at or after min_old_lo, so no edit shifts that line's start - its
+/// old-frame and final-buffer positions coincide, and retokenizing the final
+/// bytes from there matches a fresh parse however the edits interleaved.
+/// Tokens before the window are kept unshifted; no tail follows it.
+fn updateTokensWide(ast: *Ast, min_old_lo: ByteOffset) Allocator.Error!TokenIndex {
+    // Same line-boundary walk as the precise path: skip a '\n' at the edit
+    // point (it floats back to the edit point), then back up to the line's
+    // start.
+    var b_lo: usize = min_old_lo;
+    if (ast.bytes.items[b_lo] == '\n' and b_lo > 0) b_lo -= 1;
+    while (b_lo != 0 and ast.bytes.items[b_lo] != '\n') b_lo -= 1;
+
+    // The token at the line start: the last old token starting at or before
+    // it is the previous line's last, so +1 moves to the window's first
+    // token. token_lo == 0 => retok from the very start.
+    var token_lo = ast.sourceIndexToTokenIndex(b_lo);
+    if (token_lo != 0 and token_lo < ast.tokens.len - 1) token_lo += 1;
+    const retok_start: usize = if (token_lo == 0) 0 else b_lo;
+
+    // The window covers the whole tail, so assembleTokens appends eof from
+    // the retok itself; the group delta is unused (nothing follows to shift).
+    const group = [_]Group{.{
+        .token_lo = token_lo,
+        .token_hi = @intCast(ast.tokens.len),
+        .retok_start = retok_start,
+        .retok_upper = ast.bytes.items.len - 1,
+        .delta = 0,
+    }};
+    return assembleTokens(ast, &group);
+}
+
+fn minOldLo(resolved: []const ResolvedRange) ByteOffset {
+    var min: ByteOffset = std.math.maxInt(ByteOffset);
+    for (resolved) |r| min = @min(min, r.old_lo);
+    return min;
+}
+
+/// Retokenizes the whole lines around every edit range and splices the new
+/// tokens in, shifting each surviving token start by the cumulative length
+/// delta of all preceding ranges. `ranges` must be sorted by pre-edit
+/// position and pairwise disjoint (sortAndLocate + BatchMode.precise).
+/// Returns null when a range's line start lands inside text an earlier range
+/// inserted - no old-frame position for the window; the caller widens.
+fn updateTokensPrecise(
+    ast: *Ast,
+    ranges: []const ResolvedRange,
+) Allocator.Error!?TokenIndex {
+    const max_byte_idx = ast.bytes.items.len - 1;
+    const old_starts = ast.tokens.items(.start);
+
+    // One entry per merged retok span. Same-line regions must merge: their
+    // line-extended retok spans cover the same tokens, and separate spans
+    // would emit those tokens twice. Adjacent-line regions merge too, so the
+    // boundary line is retokenized in a single pass.
+    var groups: std.ArrayList(Group) = .empty;
+    defer groups.deinit(ast.gpa);
+
+    // Cumulative delta of the regions before the current one (sorted order).
+    var cum: i64 = 0;
+    for (ranges, 0..) |r, idx| {
+        // Always retokenize whole line(s), because of .comment(s).
+        //
+        // Whenever deleting at a line's end the '\n' char floats back to the
+        // edit point, ie
+        // `const a = 1;^`                      =>         `const a = 1^`
+        // removed ----^^---- new line char     =>         byte_lo -^- new line char
+        var b_lo: usize = r.new_lo;
+        if (ast.bytes.items[b_lo] == '\n' and b_lo > 0) b_lo -= 1; // skip it
+        // Find the previous '\n'
+        while (b_lo != 0 and ast.bytes.items[b_lo] != '\n') b_lo -= 1; // beginning of retok range
+
+        // upper might be in the middle of a line => more bytes to retokenize
+        // which will affect more tokens => scan forward to the line's '\n'.
+        var upper: usize = r.new_hi;
+        while (upper < max_byte_idx and ast.bytes.items[upper] != '\n') upper += 1; // upper boundary of retok range
+
+        // Old-token window, pre-edit coords. The upper bound: the scan above
+        // found the line's end in final-buffer coords; undo the deltas of all
+        // preceding ranges plus this one (whose replacement text sits between
+        // the line start and the end) to get the old-frame position.
+        const old_hi_adj: i64 = @as(i64, @intCast(upper)) - cum - r.delta;
+
+        // The line-start newline was located in the final buffer, but old
+        // tokens carry old-frame starts: undo only the deltas of preceding
+        // regions whose text ends at or before the line start (text past it
+        // does not move the line start). A line start inside inserted text -
+        // a preceding multi-line region adjacent to this line - has no
+        // old-frame position; fall back to a full rebuild (null) rather than
+        // guess.
+        var old_b_lo: i64 = @as(i64, @intCast(b_lo));
+        for (ranges[0..idx]) |prev| {
+            if (prev.new_hi <= b_lo) {
+                old_b_lo -= prev.delta;
+            } else if (prev.new_lo <= b_lo) {
+                return null;
+            }
+        }
+
+        // Grab the token at the line start: the last old token starting at or
+        // before it is the previous line's last, so +1 moves to the first
+        // token of the edited line (the single-range rule).
+        var token_lo = ast.sourceIndexToTokenIndex(@intCast(old_b_lo));
+        if (token_lo != 0 and token_lo < ast.tokens.len - 1) token_lo += 1; // first lower range affected token (to replace)
+        // token_lo == 0 => retok from the very start; else from the line
+        // boundary found above (final-buffer coords).
+        const start_source_index = if (token_lo == 0) 0 else b_lo;
+
+        // Find the first token at or past the old-frame upper bound.
+        const old_hi: u32 = @intCast(old_hi_adj);
+        var token_hi = ast.sourceIndexToTokenIndex(old_hi);
+        while (old_starts[token_hi] < old_hi and token_hi < ast.tokens.len - 1) token_hi += 1;
+
+        // The boundary arithmetic yields an ordered retok byte range and an
+        // ordered token window; asserted so a regression trips in debug
+        // builds. old_hi is a comparison boundary, not a bytes index: for a
+        // delete it may legitimately exceed the source length - safe, its
+        // only consumers compare it (sourceIndexToTokenIndex clamps
+        // past-the-end to the eof token).
+        assert(old_b_lo <= old_hi_adj);
+        assert(token_lo <= token_hi);
+
+        if (groups.items.len == 0 or b_lo > groups.items[groups.items.len - 1].retok_upper) {
+            try groups.append(ast.gpa, .{
+                .token_lo = token_lo,
+                .token_hi = token_hi,
+                .retok_start = start_source_index,
+                .retok_upper = upper,
+                .delta = r.delta,
+            });
+        } else {
+            const g = &groups.items[groups.items.len - 1];
+            g.token_lo = @min(g.token_lo, token_lo);
+            g.token_hi = @max(g.token_hi, token_hi);
+            g.retok_upper = @max(g.retok_upper, upper);
+            g.delta += r.delta;
+        }
+        cum += r.delta;
+    }
+
+    // Windows must not cross (a crossed window would rewind the assembly
+    // cursor). Pairwise-disjoint sorted ranges make that structural; asserted
+    // as debug-build insurance.
+    for (1..groups.items.len) |i| {
+        assert(!(groups.items[i].token_lo < groups.items[i - 1].token_hi));
+    }
+    return try assembleTokens(ast, groups.items);
+}
+
+/// Splices `ranges` into the tree: each range replaces its span in the
+/// document state produced by the preceding ranges (LSP `didChange`
+/// sequential semantics), clamped to the content length so the NUL sentinel
+/// is never replaced, an inverted range degrading to an insertion at `lo`.
+/// Tokens and nodes then match a fresh full parse of the edited source;
+/// toStdAst() results are invalidated by any update(). Batches whose spans
+/// overlap in the pre-edit frame take one retok window to eof; a range
+/// pointing inside earlier inserted text forces a full rebuild. An empty
+/// batch is a no-op.
 ///
-/// On error, the tree is left tainted: tokens reflect the edited source, but
-/// nodes and root-decl checkpoints may have been truncated or rewound
-/// mid-rebuild. Never use the node API on a tree whose update() failed —
-/// destroy() it (safe after any update() outcome) and re-parse from `bytes`
-/// if you still need an AST.
+/// The only failure is OOM: on failure `bytes` may be partially spliced
+/// while tokens and nodes are stale. Never use the node API on a tree whose
+/// update() failed - destroy() it (safe after any update() outcome) and
+/// re-parse from `bytes` if you still need an AST.
 pub fn update(
     ast: *Ast,
-    prev_bytes_len: u32,
-    byte_lo: u32,
-    byte_hi: u32,
+    ranges: []const EditRange,
 ) Allocator.Error!void {
+    if (ranges.len == 0) return;
+
+    var eff: std.ArrayList(Eff) = .empty;
+    defer eff.deinit(ast.gpa);
+    try spliceRanges(ast, ranges, &eff);
+    assert(ast.bytes.items[ast.bytes.items.len - 1] == 0);
     ast.source = ast.bytes.items[0 .. ast.bytes.items.len - 1 :0];
-    if (try ast.updateTokens(prev_bytes_len, byte_lo, byte_hi)) |affected_indices| {
+
+    var resolved: std.ArrayList(ResolvedRange) = .empty;
+    defer resolved.deinit(ast.gpa);
+    var ambiguous = false;
+    try resolveRanges(ast, ranges, eff.items, &resolved, &ambiguous);
+
+    // Below this size a full rebuild is cheaper than incremental surgery.
+    const mode = if (ast.bytes.items.len < 20 or ast.tokens.len < 20)
+        BatchMode.rebuild
+    else
+        classifyRanges(resolved.items, ambiguous);
+
+    var first_token: ?TokenIndex = null;
+    switch (mode) {
+        .precise => {
+            sortAndLocate(resolved.items);
+            first_token = try ast.updateTokensPrecise(resolved.items);
+            if (first_token == null) {
+                // A line start landed inside earlier inserted text: the wide
+                // window still represents the batch (no edit shifts the
+                // earliest line's start).
+                first_token = try ast.updateTokensWide(minOldLo(resolved.items));
+            }
+        },
+        .wide => first_token = try ast.updateTokensWide(minOldLo(resolved.items)),
+        .rebuild => {},
+    }
+    if (first_token) |first_token_lo| {
         if (ast.kind == .zig) reuse: {
-            if (!(try ast.reuseRootDecls(affected_indices))) break :reuse;
+            if (!(try ast.reuseRootDecls(first_token_lo))) break :reuse;
             return;
         }
         try ast.recreateNodes();
@@ -624,17 +784,17 @@ pub fn update(
 }
 
 /// Reuses the root declarations that end before the edit: finds the last
-/// recorded declaration whose post-parse state precedes indices.token_lo,
+/// recorded declaration whose post-parse state precedes first_token_lo,
 /// truncates the checkpoint list there, rewinds nodes/extra data to its
 /// pre-parse lengths, and reparses only the tail from the stored token
 /// index. Returns false (caller recreates all nodes) when the edit touches
 /// the first declaration, lands after the last recorded one, or fewer than
 /// two checkpoints exist.
-fn reuseRootDecls(ast: *Ast, indices: AffectedIndices) Allocator.Error!bool {
+fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     if (ast.*.root_decl_states.items.len < 2) return false; // Nothing to reuse
     const root_decl_idx = for (ast.*.root_decl_states.items, 0..) |state, root_decl_idx| {
         const aft = state.range.aft;
-        if (indices.token_lo > aft.token_idx and aft.errors_len == 0) continue;
+        if (first_token_lo > aft.token_idx and aft.errors_len == 0) continue;
         if (root_decl_idx == 0) return false;
         break root_decl_idx - 1;
     } else return false;
@@ -4577,10 +4737,11 @@ pub fn tokensToSpan(tree: *const Ast, start: Ast.TokenIndex, end: Ast.TokenIndex
 
 // --- Round-trip tests for incremental `update()` ---
 //
-// Each test applies one edit through the same protocol zigscient drives
-// (mutate `bytes` keeping the NUL sentinel, record prev length, pass the
-// replaced range in OLD-source coordinates), then asserts the incremental
-// result matches a fresh full parse of the edited source.
+// Each test applies edits through the same protocol zigscient drives
+// (mutate `bytes` keeping the NUL sentinel, record the prev length, express
+// each replaced range in the state produced by the preceding ranges - LSP
+// didChange sequential semantics), then asserts the incremental result
+// matches a fresh full parse of the edited source.
 
 const test_source =
     \\const std = @import("std");
@@ -4700,10 +4861,36 @@ fn fuzzCompare(gpa: Allocator, ast: *Ast) !void {
     try expectMatchesFreshParse(gpa, ast);
 }
 
-fn editAndUpdate(gpa: Allocator, ast: *Ast, start: usize, end: usize, new_text: []const u8) !void {
-    const prev_bytes_len = ast.bytes.items.len;
-    try ast.bytes.replaceRange(gpa, start, end - start, new_text);
-    try ast.update(@intCast(prev_bytes_len), @intCast(start), @intCast(end));
+fn editAndUpdate(ast: *Ast, start: usize, end: usize, new_text: []const u8) !void {
+    const one = [_]EditRange{.{
+        .lo = @intCast(start),
+        .hi = @intCast(end),
+        .text = new_text,
+    }};
+    try ast.update(&one);
+}
+
+/// One edit expressed in the buffer state at the time it is applied.
+const TestEdit = struct {
+    start: usize,
+    end: usize,
+    new_text: []const u8,
+};
+
+/// Issues one update with all edits - each start/end in the buffer state
+/// after the preceding edit (the sequential contract) - mirroring what
+/// zigscient does for a didChange batch.
+fn editAndUpdateMulti(ast: *Ast, edits: []const TestEdit) !void {
+    var buf: [16]EditRange = undefined;
+    assert(edits.len <= buf.len);
+    for (edits, 0..) |e, i| {
+        buf[i] = .{
+            .lo = @intCast(e.start),
+            .hi = @intCast(e.end),
+            .text = e.new_text,
+        };
+    }
+    try ast.update(buf[0..edits.len]);
 }
 
 fn makeTestAst(gpa: Allocator, mode: Mode) !Ast {
@@ -4717,7 +4904,7 @@ fn makeShapeAst(gpa: Allocator, mode: Mode) !Ast {
 test "update: insert decl at start" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
-    try editAndUpdate(testing.allocator, &ast, 0, 0, "const zero: u8 = 0;\n");
+    try editAndUpdate(&ast, 0, 0, "const zero: u8 = 0;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4725,7 +4912,7 @@ test "update: insert decl mid-file" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "pub fn add").?;
-    try editAndUpdate(testing.allocator, &ast, at, at, "const extra: u8 = 1;\n");
+    try editAndUpdate(&ast, at, at, "const extra: u8 = 1;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4733,7 +4920,7 @@ test "update: insert field into struct decl" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "    y: i32,\n").? + "    y: i32,\n".len;
-    try editAndUpdate(testing.allocator, &ast, at, at, "    z: i32,\n");
+    try editAndUpdate(&ast, at, at, "    z: i32,\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4743,7 +4930,7 @@ test "update: insert at end" {
     // The fixture's last line is a comment with no trailing `\n`, so the
     // insert leads with one to terminate the comment and land a real decl
     // at eof.
-    try editAndUpdate(testing.allocator, &ast, test_source.len, test_source.len, "\nconst tail: u8 = 9;\n");
+    try editAndUpdate(&ast, test_source.len, test_source.len, "\nconst tail: u8 = 9;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4752,7 +4939,7 @@ test "update: delete whole decl mid-file" {
     defer ast.destroy();
     const lo = std.mem.indexOf(u8, test_source, "pub fn add").?;
     const hi = std.mem.indexOf(u8, test_source, "const value").?;
-    try editAndUpdate(testing.allocator, &ast, lo, hi, "");
+    try editAndUpdate(&ast, lo, hi, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4766,7 +4953,7 @@ test "update: delete char floating newline back to edit point" {
     // terminates the field list, so no separator is required after it and
     // the program stays valid.
     const at = std.mem.indexOf(u8, test_source, "    y: i32,\n").? + "    y: i32".len;
-    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try editAndUpdate(&ast, at, at + 1, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4774,7 +4961,7 @@ test "update: delete newline joining decls" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "};\n").? + "};".len;
-    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try editAndUpdate(&ast, at, at + 1, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4782,7 +4969,7 @@ test "update: same-length replace" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "pub fn add").? + "pub fn ".len;
-    try editAndUpdate(testing.allocator, &ast, at, at + "add".len, "sub");
+    try editAndUpdate(&ast, at, at + "add".len, "sub");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4790,7 +4977,7 @@ test "update: length-changing replace" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "a: i32").? + "a: ".len;
-    try editAndUpdate(testing.allocator, &ast, at, at + "i32".len, "isize");
+    try editAndUpdate(&ast, at, at + "i32".len, "isize");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4799,7 +4986,7 @@ test "update: below threshold falls back to full recreate" {
     var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, tiny), .zig, .extended);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, tiny, "1").?;
-    try editAndUpdate(testing.allocator, &ast, at, at + 1, "2");
+    try editAndUpdate(&ast, at, at + 1, "2");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4807,7 +4994,7 @@ test "update: standard mode rebuilds nodes" {
     var ast = try makeTestAst(testing.allocator, .standard);
     defer ast.destroy();
     const at = std.mem.indexOf(u8, test_source, "pub fn add").?;
-    try editAndUpdate(testing.allocator, &ast, at, at, "const extra: u8 = 1;\n");
+    try editAndUpdate(&ast, at, at, "const extra: u8 = 1;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4819,7 +5006,7 @@ test "update: zon recreates nodes" {
     try testing.expectEqual(@as(usize, 0), ast.errors.len);
 
     const at = std.mem.indexOf(u8, ast.source, "7,") orelse return error.TestUnexpectedResult;
-    try editAndUpdate(testing.allocator, &ast, at, at + 1, "77");
+    try editAndUpdate(&ast, at, at + 1, "77");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4829,35 +5016,221 @@ test "update: chained edits match fresh parse at every step" {
 
     // 1. insert before `pub fn add`: reuse path for the decls above it.
     const at_add = std.mem.indexOf(u8, ast.source, "pub fn add").?;
-    try editAndUpdate(testing.allocator, &ast, at_add, at_add, "const extra: u8 = 1;\n");
+    try editAndUpdate(&ast, at_add, at_add, "const extra: u8 = 1;\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 2. length-changing rename inside the inserted decl: the checkpoints of
     //    the earlier decls must have survived step 1's token splice.
     const at_extra = std.mem.indexOf(u8, ast.source, "const extra").?;
-    try editAndUpdate(testing.allocator, &ast, at_extra + "const ".len, at_extra + "const extra".len, "renamed_identifier");
+    try editAndUpdate(&ast, at_extra + "const ".len, at_extra + "const extra".len, "renamed_identifier");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 3. delete the whole Point struct block (multi-line, before other
     //    decls): reuse selection must shift with the changed decl list.
     const pt_lo = std.mem.indexOf(u8, ast.source, "const Point").?;
     const pt_end = std.mem.indexOf(u8, ast.source[pt_lo..], "};\n").? + pt_lo + "};\n".len;
-    try editAndUpdate(testing.allocator, &ast, pt_lo, pt_end, "");
+    try editAndUpdate(&ast, pt_lo, pt_end, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 4. append a multi-line decl at the tail. The fixture's last line is a
     //    comment with no trailing newline, so the insert leads with one.
-    try editAndUpdate(testing.allocator, &ast, ast.source.len, ast.source.len, "\npub fn sub(a: i32, b: i32) i32 {\n    return a - b;\n}\n");
+    try editAndUpdate(&ast, ast.source.len, ast.source.len, "\npub fn sub(a: i32, b: i32) i32 {\n    return a - b;\n}\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 5. shrink replace inside `const value: u8 = 42;`.
     const at_42 = std.mem.indexOf(u8, ast.source, "42").?;
-    try editAndUpdate(testing.allocator, &ast, at_42, at_42 + 2, "7");
+    try editAndUpdate(&ast, at_42, at_42 + 2, "7");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 6. insert at byte 0: the edit touches the first decl, so
     //    reuseRootDecls declines and the nodes are recreated wholesale.
-    try editAndUpdate(testing.allocator, &ast, 0, 0, "const first: u8 = 0;\n");
+    try editAndUpdate(&ast, 0, 0, "const first: u8 = 0;\n");
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: two same-line renames in one batch" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const a = std.mem.indexOf(u8, test_source, "a + b").?;
+    // Same-length renames of `a` and `b`; the second range is expressed in
+    // the state after the first (equal lengths, so no shift).
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = a, .end = a + 1, .new_text = "x" },
+        .{ .start = a + 4, .end = a + 5, .new_text = "y" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: length-changing rename plus later shrink" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // The first rename grows `a` to `long_name` (+8); the later `42` -> `7`
+    // shrink must see every token between the two ranges shifted by +8 - a
+    // tail-only shift would corrupt them, and the oracle compares all token
+    // starts. The second range's coords are in the post-first-edit state.
+    const a_at = std.mem.indexOf(u8, test_source, "return a + b;").? + "return ".len;
+    const v42 = std.mem.indexOf(u8, test_source, "= 42;").? + "= ".len;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = a_at, .end = a_at + 1, .new_text = "long_name" },
+        .{ .start = v42 + 8, .end = v42 + 8 + 2, .new_text = "7" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: delete at start and insert at end" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Far-apart regions with opposite-signed deltas: delete the whole first
+    // line, then append a decl at EOF (coordinates in the post-delete state).
+    const line1_len = std.mem.indexOfScalar(u8, test_source, '\n').? + 1;
+    const eof = test_source.len;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = 0, .end = line1_len, .new_text = "" },
+        .{ .start = eof - line1_len, .end = eof - line1_len, .new_text = "const extra: u8 = 9;" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: two insertions on the same line" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Wrap `a + b` in parens with two zero-length ranges on one line; the
+    // retok spans must merge (they share the line's tokens).
+    const a = std.mem.indexOf(u8, test_source, "a + b").?;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = a, .end = a, .new_text = "(" },
+        .{ .start = a + 6, .end = a + 6, .new_text = ")" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: reverse-order batch" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // The later-in-document edit is listed first: spec-legal (changes apply
+    // in array order), and the engine sorts by pre-edit position. The second
+    // range's coordinates are unaffected by the first (later in document).
+    const a = std.mem.indexOf(u8, test_source, "a + b").?;
+    const v42 = std.mem.indexOf(u8, test_source, "= 42;").? + "= ".len;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = v42, .end = v42 + 2, .new_text = "7" },
+        .{ .start = a, .end = a + 1, .new_text = "q" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: chained multi-range batches" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Two batches in sequence; the oracle after each catches a checkpoint
+    // left stale by the first batch's multi-region surgery.
+    const a = std.mem.indexOf(u8, test_source, "a + b").?;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = a, .end = a + 1, .new_text = "x" },
+        .{ .start = a + 4, .end = a + 5, .new_text = "y" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+    const c = std.mem.indexOf(u8, ast.source, "return x + y;").? + "return ".len;
+    try editAndUpdateMulti(&ast, &.{
+        .{ .start = c, .end = c + 1, .new_text = "1" },
+        .{ .start = c + 4, .end = c + 5, .new_text = "2" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+fn resolvedSpan(old_lo: ByteOffset, old_hi: ByteOffset) ResolvedRange {
+    return .{
+        .old_lo = old_lo,
+        .old_hi = old_hi,
+        .new_lo = old_lo,
+        .new_hi = old_hi,
+        .new_len = old_hi - old_lo,
+        .delta = 0,
+    };
+}
+
+test "classify: disjoint precise, overlapping wide, ambiguous rebuild" {
+    const disjoint = [_]ResolvedRange{ resolvedSpan(0, 5), resolvedSpan(5, 9) }; // touching: disjoint
+    try testing.expectEqual(BatchMode.precise, classifyRanges(&disjoint, false));
+    const overlapping = [_]ResolvedRange{ resolvedSpan(0, 5), resolvedSpan(3, 9) };
+    try testing.expectEqual(BatchMode.wide, classifyRanges(&overlapping, false));
+    try testing.expectEqual(BatchMode.rebuild, classifyRanges(&overlapping, true));
+}
+
+test "update: overlapping spans take the wide path" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Range 0 deletes "42"; range 1's post-delete coords cover the space
+    // before the seam and the ';' after it: undoing range 0 stretches its
+    // pre-edit span over the deleted region, so the spans overlap and no
+    // per-region window exists. One retok window to eof represents the
+    // batch; the oracle checks the result against a fresh parse.
+    const v = std.mem.indexOf(u8, test_source, "42").?;
+    try ast.update(&.{
+        .{ .lo = @intCast(v), .hi = @intCast(v + 2), .text = "" },
+        .{ .lo = @intCast(v - 1), .hi = @intCast(v), .text = " 7" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: range spanning a deletion seam takes the wide path" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Delete "42", then replace the seam itself (space + ';'): the range
+    // covers bytes from before and after the deleted region in the
+    // post-delete state, straddling the seam. Same wide path.
+    const v = std.mem.indexOf(u8, test_source, "42").?;
+    try ast.update(&.{
+        .{ .lo = @intCast(v), .hi = @intCast(v + 2), .text = "" },
+        .{ .lo = @intCast(v - 1), .hi = @intCast(v + 1), .text = " 7;" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: range past eof clamps, sentinel intact" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    const at = std.mem.indexOf(u8, test_source, "= 42;").? + "= ".len;
+    // hi overshoots the document by 100 bytes: clamped to the content end,
+    // so the tail (through the NUL sentinel's position) is replaced.
+    try ast.update(&.{
+        .{ .lo = @intCast(at), .hi = @intCast(test_source.len + 100), .text = "1;" },
+    });
+    try testing.expectEqual(@as(u8, 0), ast.bytes.items[ast.bytes.items.len - 1]);
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: inverted and past-eof ranges clamp to an insertion at eof" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // lo and hi both past the content end, inverted relative to each other:
+    // both clamp to the content end, so the text lands after the last byte -
+    // the trailing comment simply grows.
+    try ast.update(&.{
+        .{ .lo = @intCast(test_source.len + 50), .hi = @intCast(test_source.len + 60), .text = " and more" },
+    });
+    try testing.expect(std.mem.endsWith(u8, ast.source, "// trailing note and more"));
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: edit inside earlier inserted text rebuilds" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    // Range 0 inserts "XX" into the trailing comment; range 1 points inside
+    // that inserted text - no unique pre-edit position, full rebuild path.
+    const c = std.mem.indexOf(u8, test_source, "// trailing").? + "//".len;
+    try ast.update(&.{
+        .{ .lo = @intCast(c), .hi = @intCast(c), .text = "XX" },
+        .{ .lo = @intCast(c + 1), .hi = @intCast(c + 2), .text = "" },
+    });
+    try testing.expect(std.mem.indexOf(u8, ast.source, "//X trailing") != null);
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: empty batch is a no-op" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+    try ast.update(&.{});
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4882,7 +5255,45 @@ test "update: fuzz random edits match fresh parse" {
         for (0..snip_len) |j| {
             snip[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
         }
-        try editAndUpdate(testing.allocator, &ast, lo, hi, snip[0..snip_len]);
+        try editAndUpdate(&ast, lo, hi, snip[0..snip_len]);
+        try fuzzCompare(testing.allocator, &ast);
+    }
+}
+
+test "update: fuzz overlapping multi-range batches match fresh parse" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // Two-range batches with randomly positioned, frequently overlapping
+    // spans: exercises the wide and rebuild paths (and same-line merges)
+    // against the oracle. Range 1's coords are simulated in the state range
+    // 0 produces, so the batches are spec-legal sequential edits.
+    var prng = std.Random.DefaultPrng.init(0xa5a5f00d1234abcd);
+    const rand = prng.random();
+
+    var i: usize = 0;
+    while (i < 200) : (i += 1) {
+        const len0 = ast.source.len;
+        if (len0 == 0 or len0 > 4096) break; // keep the random walk bounded
+        const lo0 = rand.uintLessThan(usize, len0);
+        const hi0 = @min(lo0 + rand.uintLessThan(usize, 16), len0);
+        var snip0: [17]u8 = undefined;
+        const snip0_len = rand.uintLessThan(usize, 17);
+        for (0..snip0_len) |j| {
+            snip0[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
+        }
+        const len1 = len0 - (hi0 - lo0) + snip0_len;
+        const lo1 = if (len1 == 0) 0 else rand.uintLessThan(usize, len1);
+        const hi1 = if (len1 == 0) 0 else @min(lo1 + rand.uintLessThan(usize, 16), len1);
+        var snip1: [17]u8 = undefined;
+        const snip1_len = rand.uintLessThan(usize, 17);
+        for (0..snip1_len) |j| {
+            snip1[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
+        }
+        try ast.update(&.{
+            .{ .lo = @intCast(lo0), .hi = @intCast(hi0), .text = snip0[0..snip0_len] },
+            .{ .lo = @intCast(lo1), .hi = @intCast(hi1), .text = snip1[0..snip1_len] },
+        });
         try fuzzCompare(testing.allocator, &ast);
     }
 }
@@ -4898,7 +5309,10 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
     probe_ast.destroy();
 
     var i: usize = n_create;
-    while (i < n_create + 192) : (i += 1) {
+    // The whole lifecycle (create + two edits + destroy) consumes ~24
+    // allocations (measured); past that fail_index latches on nothing and
+    // the iteration tests nothing, so sweep just past the measured total.
+    while (i < n_create + 32) : (i += 1) {
         var fa = std.testing.FailingAllocator.init(std.testing.allocator, .{ .fail_index = i });
         var ast = try makeTestAst(fa.allocator(), .extended);
 
@@ -4906,7 +5320,7 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
         // so the tree ends up owning a NON-empty errors slice — a double
         // free of an empty slice would be invisible to the allocator.
         const s1 = std.mem.indexOf(u8, ast.source, "42").? + "42".len;
-        editAndUpdate(fa.allocator(), &ast, s1, s1 + 1, "") catch {
+        editAndUpdate(&ast, s1, s1 + 1, "") catch {
             ast.destroy(); // edit 1 OOMed: the tree must still be destroyable
             continue;
         };
@@ -4918,7 +5332,7 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
         // field to empty; parser errdeirs free its lists) — the sweep
         // lands on several such allocations.
         const s2 = std.mem.indexOf(u8, ast.source, "@import(\"std\")").? + "@import(\"std\")".len;
-        editAndUpdate(fa.allocator(), &ast, s2, s2 + 1, "") catch {};
+        editAndUpdate(&ast, s2, s2 + 1, "") catch {};
 
         ast.destroy(); // safe after a failed update is part of the contract
     }
@@ -4932,14 +5346,14 @@ test "update: string-literal edits match fresh parse" {
     //    the first decl, so nodes are recreated; every later token start
     //    must still shift by the byte delta).
     const at = std.mem.indexOf(u8, ast.source, "\"std lib\"").?;
-    try editAndUpdate(testing.allocator, &ast, at, at + "\"std lib\"".len, "\"standard library\"");
+    try editAndUpdate(&ast, at, at + "\"std lib\"".len, "\"standard library\"");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 2. Replace with a string containing an escaped quote: same tag,
     //    different length — the retok window must re-derive the string
     //    token rather than splice a stale one.
     const at2 = std.mem.indexOf(u8, ast.source, "\"standard library\"").?;
-    try editAndUpdate(testing.allocator, &ast, at2, at2 + "\"standard library\"".len, "\"a\\\"b\"");
+    try editAndUpdate(&ast, at2, at2 + "\"standard library\"".len, "\"a\\\"b\"");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 3. Length-changing edit inside a multi-line string continuation
@@ -4948,12 +5362,12 @@ test "update: string-literal edits match fresh parse" {
     //    multiline state from there. The edit lands after the first
     //    decl, so the earlier decl's checkpoint is reused.
     const at3 = std.mem.indexOf(u8, ast.source, "first line").?;
-    try editAndUpdate(testing.allocator, &ast, at3, at3 + "first".len, "f");
+    try editAndUpdate(&ast, at3, at3 + "first".len, "f");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 4. Growing edit in the second continuation line.
     const at4 = std.mem.indexOf(u8, ast.source, "second line").?;
-    try editAndUpdate(testing.allocator, &ast, at4, at4 + "second line".len, "second line, extended");
+    try editAndUpdate(&ast, at4, at4 + "second line".len, "second line, extended");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -4970,27 +5384,27 @@ test "update: doc-comment tag flips match fresh parse" {
     // mid-file they would be unattached-doc-comment errors.
     const lead = "Doc for the whole fixture.";
     const at = std.mem.indexOf(u8, ast.source, lead).? - "/// ".len;
-    try editAndUpdate(testing.allocator, &ast, at, at + 3, "//"); // doc_comment token removed
+    try editAndUpdate(&ast, at, at + 3, "//"); // doc_comment token removed
     try expectMatchesFreshParse(testing.allocator, &ast);
-    try editAndUpdate(testing.allocator, &ast, at, at + 2, "//!"); // container_doc_comment re-added
+    try editAndUpdate(&ast, at, at + 2, "//!"); // container_doc_comment re-added
     try expectMatchesFreshParse(testing.allocator, &ast);
-    try editAndUpdate(testing.allocator, &ast, at, at + 3, "///"); // doc_comment restored
+    try editAndUpdate(&ast, at, at + 3, "///"); // doc_comment restored
 
     // Flips on the doc comment before `const multi` (the second decl):
     // the first decl's checkpoint precedes the edit, so it is reused and
     // multi reparses from its pre-doc-comment checkpoint state.
     const mdoc = std.mem.indexOf(u8, ast.source, "Doc for multi.").? - "/// ".len;
-    try editAndUpdate(testing.allocator, &ast, mdoc, mdoc + 3, "//");
+    try editAndUpdate(&ast, mdoc, mdoc + 3, "//");
     try expectMatchesFreshParse(testing.allocator, &ast);
     // Length change inside the doc comment text (tag unchanged).
     const at5 = std.mem.indexOf(u8, ast.source, "Doc for multi.").?;
-    try editAndUpdate(testing.allocator, &ast, at5, at5 + "Doc for multi.".len, "Documentation for multi.");
+    try editAndUpdate(&ast, at5, at5 + "Doc for multi.".len, "Documentation for multi.");
     try expectMatchesFreshParse(testing.allocator, &ast);
-    try editAndUpdate(testing.allocator, &ast, mdoc, mdoc + 2, "///"); // flip back
+    try editAndUpdate(&ast, mdoc, mdoc + 2, "///"); // flip back
 
     // Flip on the field-level doc comment inside the first decl.
     const fdoc = std.mem.indexOf(u8, ast.source, "Doc for a field.").? - "/// ".len;
-    try editAndUpdate(testing.allocator, &ast, fdoc, fdoc + 3, "//");
+    try editAndUpdate(&ast, fdoc, fdoc + 3, "//");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -5003,25 +5417,25 @@ test "update: CRLF edits match fresh parse" {
     //    the collapsed line end (there is no preceding line, so it lands on
     //    byte 0 and retokenizes the whole first line).
     const at = std.mem.indexOfScalar(u8, ast.source, '\r').?;
-    try editAndUpdate(testing.allocator, &ast, at, at + 1, "");
+    try editAndUpdate(&ast, at, at + 1, "");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 2. Convert that line back to CRLF: insert a `\r` before the bare `\n`.
     const at2 = std.mem.indexOfScalarPos(u8, ast.source, at, '\n').?;
-    try editAndUpdate(testing.allocator, &ast, at2, at2, "\r");
+    try editAndUpdate(&ast, at2, at2, "\r");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 3. Insert a bare `\n` after a `\r\n` — an empty LF-terminated line
     //    between `};` and the next doc comment.
     const at3 = std.mem.indexOf(u8, ast.source, "};\r\n").? + "};\r\n".len;
-    try editAndUpdate(testing.allocator, &ast, at3, at3, "\n");
+    try editAndUpdate(&ast, at3, at3, "\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 
     // 4. Inside the multi-line string: replace a continuation line's
     //    `\r\n` with a bare `\n` (the tokenizer accepts either terminator
     //    there); the retok window starts at the `\\` line start.
     const at4 = std.mem.indexOf(u8, ast.source, "first line\r\n").? + "first line".len;
-    try editAndUpdate(testing.allocator, &ast, at4, at4 + 2, "\n");
+    try editAndUpdate(&ast, at4, at4 + 2, "\n");
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
 
@@ -5047,7 +5461,7 @@ test "update: fuzz random edits match fresh parse (crlf fixture)" {
         for (0..snip_len) |j| {
             snip[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
         }
-        try editAndUpdate(testing.allocator, &ast, lo, hi, snip[0..snip_len]);
+        try editAndUpdate(&ast, lo, hi, snip[0..snip_len]);
         try fuzzCompare(testing.allocator, &ast);
     }
 }
