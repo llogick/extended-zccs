@@ -905,7 +905,15 @@ fn updateTokensPrecise(
         } else {
             const g = &groups.items[groups.items.len - 1];
             g.token_lo = @min(g.token_lo, token_lo);
-            g.token_hi = @max(g.token_hi, token_hi);
+            // The window end takes the last member's mapping: `upper` is the
+            // line end in final-buffer coords and already includes every
+            // same-line range's delta, so only `upper - cum` after the last
+            // member maps back to the true old-frame line end (later-sorted
+            // members sit on following lines, past it). An earlier member's
+            // partial-cum bound overshoots by the deltas of same-line ranges
+            // sorted after it, and the window would delete old tokens whose
+            // final positions land past the retok span.
+            g.token_hi = token_hi;
             g.retok_upper = @max(g.retok_upper, upper);
             g.delta += r.delta;
         }
@@ -5470,6 +5478,30 @@ test "update: overlapping batch equals sequential single-range updates" {
     try expectMatchesFreshParse(testing.allocator, &ast_batch);
 }
 
+test "update: same-line insert+replace keeps the next line's first token" {
+    // Fixture stays above the rebuild gate (>=20 bytes, >=20 tokens) so
+    // the batch takes the precise path the regression guards.
+    const src =
+        \\const x = 1;
+        \\const y = 2;
+        \\const z = 3;
+        \\const w = 4;
+    ;
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, src), .zig, .extended);
+    defer ast.destroy();
+
+    // The replacement is first in input order (its coordinates predate the
+    // insertion); sorting puts the insertion first on their shared line.
+    // The merged window's old-frame upper bound must undo every delta on
+    // the line -- including the later-sorted replacement's -- or it drops
+    // next-line tokens whose final positions sit past the retok span.
+    try ast.update(&.{
+        .{ .lo = 10, .hi = 11, .text = "222222" }, // '1' on line 1
+        .{ .lo = 6, .hi = 6, .text = "QQQQQ" }, // before 'x', same line
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
 test "update: empty batch is a no-op" {
     var ast = try makeTestAst(testing.allocator, .extended);
     defer ast.destroy();
@@ -5499,6 +5531,51 @@ test "update: fuzz random edits match fresh parse" {
             snip[j] = 32 + rand.uintLessThan(u8, 95); // printable ASCII
         }
         try editAndUpdate(&ast, lo, hi, snip[0..snip_len]);
+        try fuzzCompare(testing.allocator, &ast);
+    }
+}
+
+test "update: fuzz three-range batches match fresh parse" {
+    var ast = try makeTestAst(testing.allocator, .extended);
+    defer ast.destroy();
+
+    // Three-range batches exercise multi-range assembly beyond the pair
+    // cap: out-of-order precise batches, window batches and rebuilds,
+    // against the oracle. Range coords are simulated in the state each
+    // preceding range produces (spec-legal sequential edits), like the
+    // two-range fuzz test.
+    var prng = std.Random.DefaultPrng.init(0x3c0de5eed1234567);
+    const rand = prng.random();
+
+    var i: usize = 0;
+    while (i < 30) : (i += 1) {
+        const len0 = ast.source.len;
+        if (len0 == 0 or len0 > 4096) break; // keep the random walk bounded
+        const lo0 = rand.uintLessThan(usize, len0);
+        const hi0 = @min(lo0 + rand.uintLessThan(usize, 8), len0);
+        var s0: [9]u8 = undefined;
+        const n0 = rand.uintLessThan(usize, 9);
+        for (0..n0) |j| s0[j] = 32 + rand.uintLessThan(u8, 95);
+
+        const len1 = len0 - (hi0 - lo0) + n0;
+        const lo1 = if (len1 == 0) 0 else rand.uintLessThan(usize, len1);
+        const hi1 = if (len1 == 0) 0 else @min(lo1 + rand.uintLessThan(usize, 8), len1);
+        var s1: [9]u8 = undefined;
+        const n1 = rand.uintLessThan(usize, 9);
+        for (0..n1) |j| s1[j] = 32 + rand.uintLessThan(u8, 95);
+
+        const len2 = len1 - (hi1 - lo1) + n1;
+        const lo2 = if (len2 == 0) 0 else rand.uintLessThan(usize, len2);
+        const hi2 = if (len2 == 0) 0 else @min(lo2 + rand.uintLessThan(usize, 8), len2);
+        var s2: [9]u8 = undefined;
+        const n2 = rand.uintLessThan(usize, 9);
+        for (0..n2) |j| s2[j] = 32 + rand.uintLessThan(u8, 95);
+
+        try ast.update(&.{
+            .{ .lo = @intCast(lo0), .hi = @intCast(hi0), .text = s0[0..n0] },
+            .{ .lo = @intCast(lo1), .hi = @intCast(hi1), .text = s1[0..n1] },
+            .{ .lo = @intCast(lo2), .hi = @intCast(hi2), .text = s2[0..n2] },
+        });
         try fuzzCompare(testing.allocator, &ast);
     }
 }
