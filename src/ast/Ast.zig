@@ -1048,16 +1048,19 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     ast.nodes.len = state.range.pre.nodes_len;
     ast.xtra_data.items.len = state.range.pre.xtra_data_len;
 
+    var scratch: std.ArrayList(Node.Index) = try .initCapacity(gpa, ast.root_decl_states.items.len);
+    for (ast.*.root_decl_states.items) |pstate| scratch.appendAssumeCapacity(pstate.node_idx);
+
     var parser: Parse = .{
         .gpa = gpa,
         .mode = ast.mode,
         .source = ast.source,
         .tokens = ast.tokens,
         .errors = .empty,
-        .nodes = .empty,
-        .extra_data = .empty,
-        .scratch = .empty,
-        .root_decl_states = .empty,
+        .nodes = ast.nodes.toMultiArrayList(),
+        .extra_data = ast.xtra_data,
+        .scratch = scratch,
+        .root_decl_states = ast.root_decl_states,
         .tok_i = state.range.pre.token_idx,
         .field_state = state.range.pre.field_state,
         .last_field = state.range.pre.last_field,
@@ -1065,24 +1068,20 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     defer parser.errors.deinit(gpa);
     defer parser.scratch.deinit(gpa);
 
-    // The parser appends to the node-side containers while it parses, and
-    // list growth reallocates: sharing the tree's buffers would free memory
-    // the tree still points at mid-parse, so an OOM would leave ast.*
-    // dangling and destroy() invalid-free. The parser works on owned copies
-    // (as recreateNodes does). The three errdefer cleanups reference the
-    // parser's fields, which growth updates in place -- a snapshot taken
-    // before parsing would dangle at the freed old buffer. On failure the tree keeps the
-    // buffers it owns; on success the copies are published in place of the
-    // tree's, each old buffer freed just after its replacement.
-    errdefer parser.nodes.deinit(gpa);
-    errdefer parser.extra_data.deinit(gpa);
-    errdefer parser.root_decl_states.deinit(gpa);
-
-    parser.nodes = try ast.nodes.toMultiArrayList().clone(gpa);
-    parser.extra_data = try ast.xtra_data.clone(gpa);
-    parser.root_decl_states = try ast.root_decl_states.clone(gpa);
-    parser.scratch = try std.ArrayList(Node.Index).initCapacity(gpa, ast.root_decl_states.items.len);
-    for (ast.*.root_decl_states.items) |pstate| parser.scratch.appendAssumeCapacity(pstate.node_idx);
+    // The parser mutates the tree's buffers in place -- no copies, so a
+    // reuse update costs no node-side memcpy. When a container grows it
+    // reallocates, leaving the tree's field structs pointing at freed
+    // memory until this funnel runs; every exit path -- success or error --
+    // republishes the parser's current containers into the tree, so the
+    // tree never keeps a freed pointer and nothing leaks. The node-side
+    // containers are never freed by the parser: the tree owns them across
+    // the whole call, truncated but intact on failure.
+    defer {
+        ast.*.nodes = parser.nodes.toOwnedSlice();
+        ast.*.xtra_data = parser.extra_data;
+        ast.*.extra_data = parser.extra_data.items[0..];
+        ast.*.root_decl_states = parser.root_decl_states;
+    }
 
     switch (ast.kind) {
         .zig => try parser.parseRoot(),
@@ -1095,21 +1094,7 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     // Free the old errors only once the replacement is secured: freeing
     // before the toOwnedSlice above would dangle ast.*.errors on OOM.
     gpa.free(ast.*.errors);
-
-    // Publish the copies, freeing each old buffer only once its replacement
-    // is secured; toOwnedSlice cannot fail, so no failing call sits between
-    // a deinit and its assignment.
-    var old_nodes = ast.*.nodes;
-    ast.*.nodes = parser.nodes.toOwnedSlice();
-    old_nodes.deinit(gpa);
-    var old_xtra = ast.*.xtra_data;
-    ast.*.xtra_data = parser.extra_data;
-    old_xtra.deinit(gpa);
-    ast.*.extra_data = parser.extra_data.items[0..];
     ast.*.errors = errors;
-    var old_states = ast.*.root_decl_states;
-    ast.*.root_decl_states = parser.root_decl_states;
-    old_states.deinit(gpa);
 
     return true;
 }
@@ -5723,12 +5708,13 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
 }
 
 test "update: OOM in reuseRootDecls leaves a destroyable, leak-free tree" {
-    // The reuse path reparses from a mid-file decl. The parser appends to
-    // the node-side containers while it parses, and growth reallocates: if
-    // the parser shares the tree's buffers, an OOM mid-parse leaves ast.*
-    // pointing at freed memory and destroy() invalid-frees. The sweep makes
-    // every allocation index fail in turn, so growth-induced OOMs land
-    // inside the reuse parse; the tree must stay destroyable and balanced.
+    // The reuse path reparses from a mid-file decl into the tree's own
+    // buffers; list growth reallocates them mid-parse. A failure that left
+    // the tree's field structs pointing at the freed old buffer would make
+    // destroy() invalid-free -- the rebind funnel in reuseRootDecls exists
+    // exactly to prevent that. The sweep makes every allocation index fail
+    // in turn, so growth-induced OOMs land inside the reuse parse; the tree
+    // must stay destroyable and balanced.
     var big: std.ArrayList(u8) = .empty;
     defer big.deinit(testing.allocator);
     {
@@ -5773,6 +5759,33 @@ test "update: OOM in reuseRootDecls leaves a destroyable, leak-free tree" {
         ast.destroy();
         try testing.expectEqual(fa.deallocations, fa.allocations);
     }
+}
+
+test "update: reuse reparse reuses the tree's buffers in place" {
+    // The server's whole pipeline reads the AST off this path, so the reuse
+    // reparse must not copy the node-side containers: an OOM there is fatal
+    // downstream anyway (the rebind funnel keeps the tree destroyable), and
+    // a clone would tax every reuse update with a full-buffer memcpy. An
+    // identical-shape replacement grows no container, so the buffers must
+    // come out byte-identical; reintroduce a copy and this fails.
+    const src = "const a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\nconst e = 5;\n";
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, src), .zig, .extended);
+    defer ast.destroy();
+
+    const decl = "const c = 3;";
+    const lo = std.mem.indexOf(u8, ast.source, decl).?;
+    const nodes_before = ast.nodes.ptrs;
+    const xtra_before = ast.xtra_data.items.ptr;
+    const states_before = ast.root_decl_states.items.ptr;
+
+    try ast.update(&.{.{ .lo = @intCast(lo), .hi = @intCast(lo + decl.len), .text = "const c = 4;" }});
+
+    // capacity > 0 rules out the empty sentinel's undefined ptrs, so the
+    // comparison below has teeth.
+    try testing.expect(ast.nodes.capacity > 0);
+    try testing.expectEqual(nodes_before, ast.nodes.ptrs);
+    try testing.expectEqual(xtra_before, ast.xtra_data.items.ptr);
+    try testing.expectEqual(states_before, ast.root_decl_states.items.ptr);
 }
 
 test "update: string-literal edits match fresh parse" {
