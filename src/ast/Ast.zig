@@ -1069,9 +1069,9 @@ fn reuseRootDecls(ast: *Ast, first_token_lo: u32) Allocator.Error!bool {
     // list growth reallocates: sharing the tree's buffers would free memory
     // the tree still points at mid-parse, so an OOM would leave ast.*
     // dangling and destroy() invalid-free. The parser works on owned copies
-    // (as recreateNodes does). The errdeirs reference the parser's fields,
-    // which growth updates in place -- a snapshot taken before parsing
-    // would dangle at the freed old buffer. On failure the tree keeps the
+    // (as recreateNodes does). The three errdefer cleanups reference the
+    // parser's fields, which growth updates in place -- a snapshot taken
+    // before parsing would dangle at the freed old buffer. On failure the tree keeps the
     // buffers it owns; on success the copies are published in place of the
     // tree's, each old buffer freed just after its replacement.
     errdefer parser.nodes.deinit(gpa);
@@ -1137,7 +1137,8 @@ fn recreateNodes(ast: *Ast) Allocator.Error!void {
     defer parser.nodes.deinit(gpa);
     defer parser.scratch.deinit(gpa);
     // Success moves these into the tree (plain copies, so a defer would
-    // double-free); on failure only the errdeirs run and they own them.
+    // double-free); on failure only the errdefer cleanups run, and they
+    // own the lists.
     errdefer parser.extra_data.deinit(gpa);
     errdefer parser.root_decl_states.deinit(gpa);
 
@@ -5712,8 +5713,8 @@ test "update: OOM mid-rebuild leaves a destroyable, leak-free tree" {
         // edit touches the first declaration), so recreateNodes tears the
         // node side down and reparses. An OOM anywhere in that reparse must
         // leave the tree destroyable (the teardown funnel resets every
-        // field to empty; parser errdeirs free its lists) — the sweep
-        // lands on several such allocations.
+        // field to empty; the parser's errdefer cleanups free its lists) —
+        // the sweep lands on several such allocations.
         const s2 = std.mem.indexOf(u8, ast.source, "@import(\"std\")").? + "@import(\"std\")".len;
         editAndUpdate(&ast, s2, s2 + 1, "") catch {};
 
