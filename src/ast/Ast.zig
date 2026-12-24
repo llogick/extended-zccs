@@ -418,6 +418,13 @@ fn spliceRanges(
     ranges: []const EditRange,
     out: *std.ArrayList(Eff),
 ) Allocator.Error!void {
+    if (ranges.len > 1) {
+        // n sequential replaceRange calls each memmove the buffer tail; the
+        // single pass builds the same buffer with one copy per untouched
+        // gap. A single range keeps the in-place call, which needs no second
+        // buffer when the allocation has slack.
+        if (try spliceSinglePass(ast, ranges, out)) return;
+    }
     for (ranges) |r| {
         const content_end: ByteOffset = @intCast(ast.bytes.items.len - 1);
         const lo = @min(r.lo, content_end);
@@ -425,6 +432,74 @@ fn spliceRanges(
         try ast.bytes.replaceRange(ast.gpa, lo, hi - lo, r.text);
         try out.append(ast.gpa, .{ .lo = lo, .hi = hi });
     }
+}
+
+/// Builds the batch-applied buffer in one forward pass. The built prefix
+/// followed by the not-yet-copied original suffix is exactly the document
+/// state the next range's `lo`/`hi` refer to, so each range copies the
+/// untouched gap, appends its text, and advances `src`. A range landing
+/// inside the built prefix (earlier inserted text, or a region an earlier
+/// range already passed) has no frame in this model: the caller splices
+/// sequentially instead, which is the defining semantics. On
+/// success `ast.bytes` is replaced; the final tail copy carries the NUL
+/// sentinel over (every range stops at the content end, so `src` never
+/// passes it).
+fn spliceSinglePass(
+    ast: *Ast,
+    ranges: []const EditRange,
+    out: *std.ArrayList(Eff),
+) Allocator.Error!bool {
+    // Dry run of the copy loop before allocating: a batch with a range
+    // inside the dry_built prefix can never be represented in one pass, and
+    // building the buffer only to drop it would pay a full-document copy
+    // on every update. The scan mirrors the loop below (same clamps, same
+    // `src` advance), so the in-loop seam check stays a backstop, not the
+    // primary guard.
+    var dry_built: usize = 0; // dry run: buffer size the build pass would reach
+    var src: usize = 0; // next original byte not yet copied (both passes)
+    for (ranges) |r| {
+        const content_end: ByteOffset = @intCast(dry_built + (ast.bytes.items.len - src) - 1);
+        const lo = @min(r.lo, content_end);
+        const hi = @max(@min(r.hi, content_end), lo);
+        if (lo < dry_built) return false;
+        const seg: usize = src + (lo - dry_built);
+        dry_built = seg + r.text.len;
+        src = seg + (hi - lo);
+    }
+    src = 0; // the build pass restarts from the original buffer
+
+    var buf: std.ArrayList(u8) = .empty;
+    errdefer buf.deinit(ast.gpa);
+    // Upper bound on the final size: the original buffer (content plus
+    // sentinel) plus every inserted text; deletions only shrink it.
+    var cap: usize = ast.bytes.items.len;
+    for (ranges) |r| cap += r.text.len;
+    try buf.ensureTotalCapacity(ast.gpa, cap);
+
+    for (ranges) |r| {
+        const built = buf.items.len;
+        const content_end: ByteOffset = @intCast(built + (ast.bytes.items.len - src) - 1);
+        const lo = @min(r.lo, content_end);
+        const hi = @max(@min(r.hi, content_end), lo);
+        if (lo < built) {
+            buf.deinit(ast.gpa);
+            out.shrinkRetainingCapacity(0); // the sequential fallback re-adds every entry
+            return false;
+        }
+        const seg: usize = src + (lo - built);
+        buf.appendSliceAssumeCapacity(ast.bytes.items[src..seg]);
+        buf.appendSliceAssumeCapacity(r.text);
+        try out.append(ast.gpa, .{ .lo = lo, .hi = hi });
+        src = seg + (hi - lo);
+    }
+    buf.appendSliceAssumeCapacity(ast.bytes.items[src..]);
+
+    // Secure the new buffer before releasing the old one, so nothing reads
+    // a dangling `bytes` between the two (same order as assembleTokens).
+    var old_bytes = ast.*.bytes;
+    ast.*.bytes = buf;
+    old_bytes.deinit(ast.gpa);
+    return true;
 }
 
 /// Expresses each range in pre-edit coordinates by undoing the preceding
@@ -505,15 +580,136 @@ const Group = struct {
     delta: i64, // summed length change of the group's ranges
 };
 
-/// Assembles the final token list in one forward pass: untouched old tokens
-/// carry the cumulative delta of all preceding groups; retok spans contribute
-/// fresh tokens already in final-buffer coords. The retok loop breaks at .eof
-/// without appending it while old tokens remain after the window (eof is
-/// retained/shifted with the tail); a window covering the tail
-/// (token_hi == tokens.len) appends it from the retok. Returns the index of
-/// the first affected old token.
+/// Bulk-appends `n` untouched old tokens starting at `cursor`: tags copy
+/// verbatim, starts carry the cumulative `shift`. Untouched runs commonly
+/// span most of the list (an edit near one end), where per-token appends
+/// pay a capacity check and an element store per token; `resize` secures
+/// the capacity and extends `len`, then the not-yet-initialized tail is
+/// fully overwritten through the slice's typed field arrays.
+fn appendOldRun(
+    out: *TokenList,
+    gpa: Allocator,
+    old_tags: []const Token.Tag,
+    old_starts: []const ByteOffset,
+    cursor: u32,
+    n: u32,
+    shift: i64,
+) Allocator.Error!void {
+    if (n == 0) return;
+    const base = out.len;
+    try out.resize(gpa, base + n);
+    var s = out.slice();
+    const tags = s.items(.tag);
+    const starts = s.items(.start);
+    @memcpy(tags[base..][0..n], old_tags[cursor..][0..n]);
+    if (shift == 0) {
+        @memcpy(starts[base..][0..n], old_starts[cursor..][0..n]);
+    } else {
+        for (0..n) |i| {
+            starts[base + i] = @intCast(@as(i64, old_starts[cursor + i]) + shift);
+        }
+    }
+}
+
+/// Splices `ins` into `tokens` in place at `at`, replacing `remove_len`
+/// entries: the tail after the replaced window shifts within the existing
+/// allocation (one memmove per field), then the length is set to the new
+/// size. Capacity is secured first, so the realloc (when the list has no
+/// slack) is the only copy — the untouched prefix never moves.
+fn spliceTokenRange(
+    tokens: *TokenList,
+    gpa: Allocator,
+    at: usize,
+    remove_len: usize,
+    ins: *const TokenList,
+) Allocator.Error!void {
+    const old_len = tokens.len;
+    const final_len = old_len - remove_len + ins.len;
+    try tokens.ensureTotalCapacity(gpa, final_len);
+    // Local view spanning both the pre-splice tail source range (needs
+    // old_len) and the post-splice destination range (needs final_len);
+    // capacity covers the max of the two.
+    var s = tokens.slice();
+    s.len = @max(old_len, final_len);
+    const ins_slice = ins.slice();
+    // Both TokenInfo fields, in place; the assert makes a third field fail
+    // the build here instead of silently skipping it in the splice.
+    comptime assert(@typeInfo(TokenInfo).@"struct".field_names.len == 2);
+    inline for ([_]TokenList.Field{ .tag, .start }) |field| {
+        const dst = s.items(field);
+        const tail_from = at + remove_len;
+        const tail_len = old_len - tail_from;
+        if (tail_len > 0) {
+            @memmove(dst[at + ins.len ..][0..tail_len], dst[tail_from..][0..tail_len]);
+        }
+        @memcpy(dst[at..][0..ins.len], ins_slice.items(field)[0..ins.len]);
+    }
+    tokens.len = final_len;
+}
+
+/// In-place assembly for a single retok window: the window's new tokens go
+/// to a small temp list, the old list splices around it (tail memmove, no
+/// prefix copy), and the tail's starts shift by the group's delta. The
+/// multi-group path below rebuilds the list instead — in-place splicing is
+/// O(tail) per group, so it only pays when there is exactly one group.
+fn assembleTokensSurgical(ast: *Ast, g: Group) Allocator.Error!TokenIndex {
+    var tmp: TokenList = .empty;
+    defer tmp.deinit(ast.gpa); // never moves into the tree; the splice copies out of it
+    // Retok count tracks the replaced window's count plus the inserted
+    // bytes' worth (each token is at least one byte); sizing tmp once keeps
+    // whole-file windows from paying growth reallocations. The cap is a
+    // hint - appends beyond it still grow correctly.
+    const tmp_cap: usize = @as(usize, @intCast(g.token_hi - g.token_lo)) + @as(usize, @intCast(@max(g.delta, 0))) + 64;
+    try tmp.ensureTotalCapacity(ast.gpa, tmp_cap);
+    var tokenizer: Tokenizer = .{
+        .buffer = ast.source,
+        .index = g.retok_start,
+    };
+    while (true) {
+        const token = tokenizer.next();
+        if (token.tag == .eof) {
+            if (g.token_hi == ast.tokens.len) {
+                try tmp.append(ast.gpa, .{
+                    .tag = token.tag,
+                    .start = @as(u32, @intCast(token.loc.start)),
+                });
+            }
+            break;
+        }
+        if (token.loc.start > g.retok_upper) break;
+        try tmp.append(ast.gpa, .{
+            .tag = token.tag,
+            .start = @as(u32, @intCast(token.loc.start)),
+        });
+    }
+
+    var owned = ast.tokens.toMultiArrayList();
+    try spliceTokenRange(&owned, ast.gpa, g.token_lo, g.token_hi - g.token_lo, &tmp);
+    ast.*.tokens = owned.toOwnedSlice();
+
+    // Retok tokens already carry final-buffer coordinates; only the tail
+    // after the window shifts, by this group's delta (no group precedes it).
+    if (g.delta != 0) {
+        const tail = g.token_lo + tmp.len;
+        if (tail < ast.tokens.len) {
+            const starts = ast.tokens.items(.start);
+            for (starts[tail..]) |*sp| sp.* = @intCast(@as(i64, sp.*) + g.delta);
+        }
+    }
+    return g.token_lo;
+}
+
+/// Assembles the final token list: a single retok window splices in place
+/// (see assembleTokensSurgical); several groups rebuild in one forward pass,
+/// where untouched old tokens carry the cumulative delta of all preceding
+/// groups and retok spans contribute fresh tokens already in final-buffer
+/// coords. The retok loop breaks at .eof without appending it while old
+/// tokens remain after the window (eof is retained/shifted with the tail);
+/// a window covering the tail (token_hi == tokens.len) appends it from the
+/// retok. Returns the index of the first affected old token.
 fn assembleTokens(ast: *Ast, groups: []const Group) Allocator.Error!TokenIndex {
     assert(groups.len > 0);
+    if (groups.len == 1) return assembleTokensSurgical(ast, groups[0]);
     const old_tags = ast.tokens.items(.tag);
     const old_starts = ast.tokens.items(.start);
 
@@ -524,12 +720,8 @@ fn assembleTokens(ast: *Ast, groups: []const Group) Allocator.Error!TokenIndex {
     var cursor: u32 = 0; // next untouched old token
     var shift: i64 = 0; // cumulative byte shift for old tokens
     for (groups) |g| {
-        while (cursor < g.token_lo) : (cursor += 1) {
-            try out_tokens.append(ast.gpa, .{
-                .tag = old_tags[cursor],
-                .start = @intCast(@as(i64, old_starts[cursor]) + shift),
-            });
-        }
+        try appendOldRun(&out_tokens, ast.gpa, old_tags, old_starts, cursor, g.token_lo - cursor, shift);
+        cursor = g.token_lo;
         var tokenizer: Tokenizer = .{
             .buffer = ast.source,
             .index = g.retok_start,
@@ -554,12 +746,7 @@ fn assembleTokens(ast: *Ast, groups: []const Group) Allocator.Error!TokenIndex {
         cursor = g.token_hi; // drop the replaced window
         shift += g.delta;
     }
-    while (cursor < ast.tokens.len) : (cursor += 1) {
-        try out_tokens.append(ast.gpa, .{
-            .tag = old_tags[cursor],
-            .start = @intCast(@as(i64, old_starts[cursor]) + shift),
-        });
-    }
+    try appendOldRun(&out_tokens, ast.gpa, old_tags, old_starts, cursor, @intCast(ast.tokens.len - cursor), shift);
 
     // Secure the new buffer, then release the old one: freeing before the
     // assignment would dangle ast.*.tokens if anything between failed.
