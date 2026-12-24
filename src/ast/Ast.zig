@@ -873,12 +873,19 @@ fn updateTokensPrecise(
 
         // Grab the token at the line start: the last old token starting at or
         // before it is the previous line's last, so +1 moves to the first
-        // token of the edited line (the single-range rule).
+        // token of the edited line. Token index 0 is both a valid index and
+        // sourceIndexToTokenIndex's "nothing at or before" answer, so tell
+        // the two apart by token 0's start: a previous line whose last token
+        // is token 0 (a file-leading token-bearing line, e.g. a doc comment)
+        // still advances; a tokenless prefix (plain comments, blank lines)
+        // has no previous token and stays at 0.
         var token_lo = ast.sourceIndexToTokenIndex(@intCast(old_b_lo));
-        if (token_lo != 0 and token_lo < ast.tokens.len - 1) token_lo += 1; // first lower range affected token (to replace)
-        // token_lo == 0 => retok from the very start; else from the line
-        // boundary found above (final-buffer coords).
-        const start_source_index = if (token_lo == 0) 0 else b_lo;
+        if (old_b_lo != 0 and (token_lo != 0 or old_starts[0] <= old_b_lo) and
+            token_lo < ast.tokens.len - 1) token_lo += 1;
+        // Retok from the line boundary in final-buffer coords; the first
+        // line's boundary is byte 0. Retoking a later line from byte 0 would
+        // overlap an earlier group's span and emit its tokens twice.
+        const start_source_index = b_lo;
 
         // Find the first token at or past the old-frame upper bound.
         const old_hi: u32 = @intCast(old_hi_adj);
@@ -925,6 +932,10 @@ fn updateTokensPrecise(
     // as debug-build insurance.
     for (1..groups.items.len) |i| {
         assert(!(groups.items[i].token_lo < groups.items[i - 1].token_hi));
+        // Retok spans start at each group's line boundary, so a new group's
+        // start is past the previous group's end by the split rule; asserted
+        // because overlapping spans would emit their tokens twice.
+        assert(groups.items[i].retok_start >= groups.items[i - 1].retok_upper);
     }
     return try assembleTokens(ast, groups.items);
 }
@@ -5498,6 +5509,38 @@ test "update: same-line insert+replace keeps the next line's first token" {
     try ast.update(&.{
         .{ .lo = 10, .hi = 11, .text = "222222" }, // '1' on line 1
         .{ .lo = 6, .hi = 6, .text = "QQQQQ" }, // before 'x', same line
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: leading comment prefix does not rewind the retok span" {
+    // A plain comment is not a token, so a file can start with a tokenless
+    // prefix. When a later range's line start has no token at or before it,
+    // the retok must still begin at that line's boundary: starting at byte 0
+    // would overlap an earlier group's retok span and emit its tokens twice.
+    const src = "// header\n\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n";
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, src), .zig, .extended);
+    defer ast.destroy();
+
+    try ast.update(&.{
+        .{ .lo = 3, .hi = 9, .text = "header\nconst x = 1;" },
+        .{ .lo = 30, .hi = 31, .text = "q" },
+    });
+    try expectMatchesFreshParse(testing.allocator, &ast);
+}
+
+test "update: leading doc comment is not mistaken for a missing previous token" {
+    // A doc comment IS a token, so token 0 can be the previous line's last.
+    // The window's first token must advance past it even though its index is
+    // 0 -- overlapping the previous group's window underflows the assembly
+    // cursor once the overlap assertion is compiled out.
+    const src = "//! doc\n\nconst a = 1;\nconst b = 2;\nconst c = 3;\nconst d = 4;\n";
+    var ast = try createFromBytesArray(testing.allocator, try bytesWithNul(testing.allocator, src), .zig, .extended);
+    defer ast.destroy();
+
+    try ast.update(&.{
+        .{ .lo = 4, .hi = 7, .text = "documentation" },
+        .{ .lo = 25, .hi = 26, .text = "q" },
     });
     try expectMatchesFreshParse(testing.allocator, &ast);
 }
