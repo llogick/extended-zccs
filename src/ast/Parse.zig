@@ -12,7 +12,7 @@ nodes: Ast.NodeList,
 extra_data: std.ArrayList(u32),
 scratch: std.ArrayList(Node.Index),
 /// Per-root-decl checkpoints, recorded only in .extended mode and handed
-/// off to the finished Ast for update() to reuse.
+/// off to the finished Ast for surgery() to reuse.
 root_decl_states: InternalStates,
 recover: bool = true,
 
@@ -426,7 +426,11 @@ fn parseRootContainerMembers(p: *Parse) Error!Members {
                             continue;
                         },
                     };
-                    try p.storeState(container_field, pre, .current(p));
+                    // The deferred `last_field` assignment runs after this
+                    // checkpoint, so record the new field explicitly.
+                    var aft = InternalState.current(p);
+                    aft.last_field = identifier;
+                    try p.storeState(container_field, pre, aft);
                     try p.scratch.append(p.gpa, container_field);
                     switch (p.tokenTag(p.tok_i)) {
                         .comma => {
@@ -533,7 +537,11 @@ fn parseRootContainerMembers(p: *Parse) Error!Members {
                         continue;
                     },
                 };
-                try p.storeState(container_field, pre, .current(p));
+                // The deferred `last_field` assignment runs after this
+                // checkpoint, so record the new field explicitly.
+                var aft = InternalState.current(p);
+                aft.last_field = identifier;
+                try p.storeState(container_field, pre, aft);
                 try p.scratch.append(p.gpa, container_field);
                 switch (p.tokenTag(p.tok_i)) {
                     .comma => {
